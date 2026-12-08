@@ -121,6 +121,11 @@ cp -r "$tmp/r-good" "$tmp/r-tampered"
 echo tampered >> "$tmp/r-tampered/demo-1.0.0.rpm"
 cp -r "$tmp/r-good" "$tmp/r-stray"
 echo extra > "$tmp/r-stray/extra.rpm"
+# Files a desktop adds to a folder on its own.
+cp -r "$tmp/r-good" "$tmp/r-ds-store"
+touch "$tmp/r-ds-store/.DS_Store"
+cp -r "$tmp/r-good" "$tmp/r-desktop-ini"
+touch "$tmp/r-desktop-ini/desktop.ini"
 # A manifest without the SBOM, signed with openssl alone (`make` and `sign` refuse it).
 cp -r "$tmp/r-good" "$tmp/r-no-sbom"
 rm "$tmp/r-no-sbom/sbom-demo-1.0.0.cdx.json"
@@ -157,10 +162,20 @@ sign_encrypted() {
     --passin-env KEYPASS < /dev/null
 }
 
-# verify <release> <trust> [more arguments]
-verify() {
+# verify_now <release> <trust> [more arguments]: as of today, for --state
+verify_now() {
   python3 "$repo/release-manifest.py" verify "$1" --project demo --trust-state "$2" \
-    --root-fingerprint "$root_fp" --standby-fingerprint "$standby_fp" --at-date "$today" "${@:3}"
+    --root-fingerprint "$root_fp" --standby-fingerprint "$standby_fp" "${@:3}"
+}
+# verify <release> <trust> [more arguments]: as of $today, whenever the run ends
+verify() { verify_now "$@" --at-date "$today"; }
+# patched <python statement> <script arguments...>: the verifier with the statement run first, to
+# stand in for a platform or a failure the test cannot make otherwise.
+patched() {
+  local code=$1
+  shift
+  python3 -c "import runpy, sys; $code; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')" \
+    "$repo/release-manifest.py" "$@"
 }
 # steps <release> <trust> [root fingerprint]: the README's openssl block
 steps() { rel=$1 trust=$2 root_fp=${3:-$root_fp} p=demo bash -c "$steps_block"; }
@@ -230,21 +245,36 @@ both "manifest signed by another key" "$tmp/r-other-signer" "$tmp/t-good" \
   "the manifest signature does not verify" "step 4: the manifest is not signed"
 both "tampered package" "$tmp/r-tampered" "$tmp/t-good" "does not match the manifest" "step 4: a listed file"
 # The limits the README states: the openssl steps pass these; only the verifier refuses them.
-limit "unlisted file in the folder" "$tmp/r-stray" "$tmp/t-good" "extra.rpm is in no set that verifies"
+limit "unlisted file in the folder" "$tmp/r-stray" "$tmp/t-good" \
+  "extra.rpm is in no set that verifies (unapproved): remove it from the folder"
+expect 1 "verifier: .DS_Store in the folder" "'.DS_Store' has an unsafe name: remove it from the folder" \
+  verify "$tmp/r-ds-store" "$tmp/t-good"
+expect 1 "verifier: desktop.ini in the folder" "desktop.ini is in no set that verifies (unapproved): remove it" \
+  verify "$tmp/r-desktop-ini" "$tmp/t-good"
+expect 1 "verifier: --all, desktop.ini in the folder" "desktop.ini belongs to no project's set: remove it" \
+  python3 "$repo/release-manifest.py" verify "$tmp/r-desktop-ini" --all --trust-state "$tmp/t-good" \
+  --root-fingerprint "$root_fp" --standby-fingerprint "$standby_fp" --at-date "$today"
 limit "manifest without an SBOM" "$tmp/r-no-sbom" "$tmp/t-good" "the manifest does not list an SBOM"
 limit "provenance does not cover the SBOM" "$tmp/r-provenance-short" "$tmp/t-good" \
   "sbom-demo-1.0.0.cdx.json is in the manifest but provenance-demo.intoto.json does not cover it"
 
 # --state.
 expect 0 "verifier: --state records list version 2" "verified" \
-  verify "$tmp/r-good" "$tmp/t-v2" --state "$tmp/state.json"
+  verify_now "$tmp/r-good" "$tmp/t-v2" --state "$tmp/state.json"
 expect 1 "verifier: --state refuses list rolled back to version 1" "older than version 2 already seen" \
-  verify "$tmp/r-good" "$tmp/t-good" --state "$tmp/state.json"
+  verify_now "$tmp/r-good" "$tmp/t-good" --state "$tmp/state.json"
 expect 0 "openssl:  list rolled back to version 1 (a stated limit)" "" steps "$tmp/r-good" "$tmp/t-good"
+expect 2 "verifier: --state with --at-date" "--state goes with today's date, not --at-date" \
+  verify "$tmp/r-good" "$tmp/t-v2" --state "$tmp/state-at-date.json"
+expect 2 "verifier: --state that cannot be locked" "cannot be locked" \
+  verify_now "$tmp/r-good" "$tmp/t-v2" --state "$tmp/r-good/demo-1.0.0.rpm/state.json"
+expect 2 "verifier: --state that cannot be written" "cannot be written: no space (test)" \
+  patched 'import tempfile; tempfile.mkstemp = lambda **_: (_ for _ in ()).throw(OSError(28, "no space (test)"))' \
+  verify "$tmp/r-good" --project demo --trust-state "$tmp/t-v2" --root-fingerprint "$root_fp" \
+  --standby-fingerprint "$standby_fp" --state "$tmp/state-unwritable.json"
 # Without fcntl (Windows), --state is refused as a usage error, not a crash.
 expect 2 "verifier: --state without fcntl" "--state needs Linux or macOS" \
-  python3 -c 'import runpy, sys; sys.modules["fcntl"] = None; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
-  "$repo/release-manifest.py" verify "$tmp/r-good" --project demo --trust-state "$tmp/t-v2" \
+  patched 'sys.modules["fcntl"] = None' verify "$tmp/r-good" --project demo --trust-state "$tmp/t-v2" \
   --root-fingerprint "$root_fp" --standby-fingerprint "$standby_fp" --state "$tmp/state-nofcntl.json"
 
 # sign --passin-env with an encrypted key.

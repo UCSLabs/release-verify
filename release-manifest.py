@@ -79,7 +79,8 @@ ours, not that they are the newest: which version to install is the installer's 
 --state needs Linux or macOS (the lock uses fcntl); everything else runs anywhere Python and
 OpenSSL do.
 
---at-date replaces today's date (UTC) for tests and audits; the date used is always printed.
+--at-date replaces today's date (UTC) for tests and audits; the date used is always printed. It
+cannot go with --state (exit 2).
 
 Exit 0: verified. Exit 1: refused. Exit 2: usage or input error. Exit 3: internal error (a bug,
 never a verdict).
@@ -105,6 +106,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 RESERVED_PREFIX = "SHA384SUMS-"
+REMOVE = "remove it from the folder (the folder must hold only the Release)"
 CTX_MANIFEST = "ucslabs-release-manifest-v1"
 CTX_CERT = "ucslabs-release-cert-v1"
 CTX_REVOCATION = "ucslabs-release-revocation-v1"
@@ -238,9 +240,9 @@ def scan(dist: Path) -> tuple[dict[str, Path], list[str]]:
     problems: list[str] = []
     for entry in sorted(os.scandir(dist), key=lambda e: e.name):
         if not stat.S_ISREG(entry.stat(follow_symlinks=False).st_mode):
-            problems.append(f"{entry.name!r} is not a regular file (directory or link)")
+            problems.append(f"{entry.name!r} is not a regular file (directory or link): {REMOVE}")
         elif not NAME_RE.match(entry.name):
-            problems.append(f"{entry.name!r} has an unsafe name")
+            problems.append(f"{entry.name!r} has an unsafe name: {REMOVE}")
         else:
             files[entry.name] = Path(entry.path)
     return files, problems
@@ -755,10 +757,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
             raise UsageError(f"--{flag.replace('_', '-')} must be sha384:<96 lowercase hex digits>")
     if args.only and args.all:
         raise UsageError("--only goes with --project, not --all")
+    if args.state and args.at_date:
+        raise UsageError("--state goes with today's date, not --at-date: an audit run must not "
+                         "record what it judged as of another day")
     now = today(args)
     print(f"date used: {now} (UTC)")
     state_path = Path(args.state) if args.state else None
-    lock = lock_state(state_path) if state_path is not None else None
+    try:
+        lock = lock_state(state_path) if state_path is not None else None
+    except OSError as exc:
+        raise UsageError(f"the state file {state_path} cannot be locked: {exc.strerror or exc}") from exc
     state = load_state(state_path)
     if state_path is None:
         print("::warning title=Release manifest::no --state file: a rolled-back Revocation list or a "
@@ -770,7 +778,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
     # The trust state verified: record it now, so a handover is remembered even when a Release
     # fails (as every Release does between a handover and its re-sign).
     if state_path is not None:
-        save_state(state_path, trust, state)
+        try:
+            save_state(state_path, trust, state)
+        except OSError as exc:
+            raise UsageError(f"the state file {state_path} cannot be written: {exc.strerror or exc}") from exc
         lock.close()
     print(f"root generation {trust.generation}; Revocation list version {trust.list_version}, "
           f"issued {trust.list_issued}")
@@ -792,7 +803,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 if name in owner:
                     errors.append(f"{name} belongs to both {owner[name]} and {project}")
                 owner[name] = project
-        errors += [f"{n} belongs to no project's set" for n in sorted(files) if n not in owner]
+        errors += [f"{n} belongs to no project's set: {REMOVE}" for n in sorted(files) if n not in owner]
     else:
         # With --project, a file outside this set is accepted only when another project's set in
         # the directory lists it and that set verifies too; anything else is unapproved. A fake,
@@ -815,7 +826,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                            for p in problems]
             else:
                 covered |= {*other_entries, *set_names(other)}
-        errors += [f"{n} is in no set that verifies (unapproved)" for n in strays if n not in covered]
+        errors += [f"{n} is in no set that verifies (unapproved): {REMOVE}" for n in strays if n not in covered]
         errors += scan_problems
 
     if errors:

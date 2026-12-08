@@ -46,6 +46,11 @@ verifier refuses it with exit 2.
 
 Download the Release's files into an empty folder, clone this repository, then:
 
+> The verifier is only as trustworthy as the copy you run: a modified `release-manifest.py` can
+> print `verified` for anything. Run it from a clean clone at a reviewed commit, or use the
+> `openssl` steps below as the independent check.
+
+
 ```sh
 python3 release-manifest.py verify <release folder> --project <project> \
   --trust-state release-trust \
@@ -63,6 +68,11 @@ python3 release-manifest.py verify <release folder> --project <project> \
   each machine or runner its own file. Runs that share one file wait for each other: each holds
   a lock on `<state>.lock`, a file the verifier creates next to it.
 - `--at-date YYYY-MM-DD` checks as of another day (UTC) instead of today, for tests and audits.
+  It cannot go with `--state` (exit 2), so an audit never records what it judged as of another
+  day.
+- The folder must hold only the Release. Any other file, including one your system adds, such
+  as macOS Finder's `.DS_Store` or Windows' `desktop.ini`, is refused by name: remove it and
+  verify again.
 
 It prints the date it used, the root generation, the Revocation list's version and issue date,
 and each set it checked. It warns when the list is more than 35 days old and refuses it after 45.
@@ -71,7 +81,7 @@ and each set it checked. It warns when the list is more than 35 days old and ref
 |---|---|
 | 0 | Verified |
 | 1 | Refused: one `::error` line per reason |
-| 2 | Usage or input error, including a state file that cannot be read, parsed or written |
+| 2 | Usage or input error, including a state file that cannot be read, parsed, locked or written |
 | 3 | Internal error: a bug in the verifier, never a verdict. Report it |
 
 A Release verifies only while its certificate is valid. It says the files are ours and their key
