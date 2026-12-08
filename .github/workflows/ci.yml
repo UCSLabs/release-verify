@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Verifier and openssl steps
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # AlmaLinux 10, pinned by digest: OpenSSL 3.5 libraries and Python 3.
+    container: docker.io/library/almalinux@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the openssl command line
+        run: bash tests/install-openssl.sh
+      - name: Test
+        run: bash tests/run.sh
