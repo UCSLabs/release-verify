@@ -68,9 +68,10 @@ python3 release-manifest.py verify <release folder> --project <project> \
 - `--project <p>` checks one project's set; `--all` checks every set in the folder (an aggregate
   Release). With `--project`, `--only <file>...` checks only the files you downloaded; at least
   one must be a package.
-- `--state <file>` is strongly recommended. It records the Revocation list version, the root
-  generation and the root handovers seen, so a later run refuses a rolled-back list or a stripped
-  handover. Without it a rollback inside 45 days cannot be seen, and the verifier warns. Give
+- `--state <file>` is strongly recommended. It records the Revocation list version, the revoked keys,
+  the root generation and the root handovers seen, so a later run refuses a rolled-back list, a list
+  that drops a revocation or a stripped handover.
+  Without it a rollback inside 45 days cannot be seen, and the verifier warns. Give
   each machine or runner its own file. Runs that share one file wait for each other: each holds
   a lock on `<state>.lock`, a file the verifier creates next to it.
 - `--at-date YYYY-MM-DD` checks as of another day (UTC) instead of today, for tests and audits.
