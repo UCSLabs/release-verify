@@ -23,6 +23,8 @@ The trust state is a directory given apart from the Release (published in
                                 context ucslabs-release-root-handover-v1
     revocations.txt, .sig       the Revocation list, signed by the newest root, context
                                 ucslabs-release-revocation-v1
+    revocations-<g>.txt, .sig   for each older generation g: its last list, signed by root g. The
+                                current list must repeat every serial and fingerprint in them
 
 Every text file is UTF-8, LF, one `key: value` per line in a fixed order (the *_FIELDS lists
 below); an unknown, missing, repeated or out-of-order field refuses. A public key is `<base64 of
@@ -35,21 +37,25 @@ Subcommands:
            --root-fingerprint sha384:<hex> --standby-fingerprint sha384:<hex>
            [--state <file>] [--at-date YYYY-MM-DD]
     make   <dir> --project <p>
+    resign <published set> --project <p> --trust-state <dir> --root-fingerprint sha384:<hex>
+           --standby-fingerprint sha384:<hex> --out <new dir> [--rebuild <dir>] [--at-date YYYY-MM-DD]
     sign   <dir> --project <p> --key <signing key> --cert <file> --cert-sig <file>
            [--passin-env NAME] [--at-date YYYY-MM-DD]
     cert   --root-key <key> --signing-public <key> --serial <n> --generation <n>
            --not-before <date> --not-after <date> --out <file>
     revocations --root-key <key> --version <n> --generation <n> --issued <date>
-           [--revoke "<serial> sha384:<hex> <date> <reason>" ...] --out <file>
+           [--revoke "<serial> sha384:<hex> <date> <reason>" ...] [--previous <list>] --out <file>
+           (--previous, the last list before this one, is required from generation 2)
     handover --standby-key <key> --generation <n> --date <date> --root-public <key>
-           --standby-public <key> --out <file>
+           --standby-public <key> --previous-list <generation n-1's last list> --out <file>
     anchors --root-public <key> --standby-public <key> --out <file>
     fingerprint <public or private key file>
 
 `cert`, `revocations` and `handover` write <out> and <out>.sig; they are the offline ceremony's
-tools. An encrypted key makes OpenSSL ask for its passphrase on the terminal, except in `sign`
-with --passin-env NAME: OpenSSL then reads it from the environment variable NAME
-(`-passin env:NAME`), so the release job never writes the decrypted key or the passphrase to disk.
+tools. An encrypted key makes OpenSSL ask for its passphrase on the
+terminal, except in `sign` with --passin-env NAME: OpenSSL then reads it from the environment
+variable NAME (`-passin env:NAME`), so the release job never writes the decrypted key or the
+passphrase to disk.
 
 `verify` refuses, with exit 1 and one `::error` line for each reason: pinned fingerprints that
 differ from anchors.txt, or a key that does not match its fingerprint; a broken handover chain, a
@@ -73,11 +79,24 @@ then gives. Runs that share a state file take turns: each holds `<state>.lock` f
 writing it. Verify in a folder that holds only the Release.
 
 A set verifies only while its certificate is valid: the <project>-latest sets are re-signed before
-that, and an older Release is not verifiable after its certificate ends. A set says its files are
-ours, not that they are the newest: which version to install is the installer's choice.
+that, and an older Release is not verifiable after its certificate ends.
+A set says its files are ours, not that they are the newest: which version to install is the
+installer's choice.
 
 --state needs Linux or macOS (the lock uses fcntl); everything else runs anywhere Python and
 OpenSSL do.
+
+`resign` is the first half of re-signing a published set (the release job does
+the rest with `make` and `sign`). It refuses unless the set verifies against its own manifest,
+signature and certificate under the root generation that certified it, as the trust state's
+handover chain gives it, with the certificate's dates and the Revocation list ignored and nothing
+else; the folder must hold that set and nothing more. Without --rebuild it also refuses a set
+whose key is on the current Revocation list: a revoked key may have signed a swapped file, so its
+sets are re-signed only as after a leak. With --rebuild (after a leak) the packages,
+every listed file but the SBOMs and the provenance, must also be exactly the rebuild's, by name and
+SHA-384; any difference refuses and names the files. It then copies into <new dir>, which it
+creates, the files the new set lists: the published files, or after a leak the published packages
+with the rebuild's SBOMs and provenance (which name the rebuild's run).
 
 --at-date replaces today's date (UTC) for tests and audits; the date used is always printed. It
 cannot go with --state (exit 2).
@@ -142,7 +161,7 @@ CERT_FIELDS = ["format", "serial", "root-generation", "algorithm", "fingerprint"
 ANCHOR_FIELDS = ["format", "root-public-key", "root-fingerprint", "standby-public-key",
                  "standby-fingerprint"]
 HANDOVER_FIELDS = ["format", "generation", "date", "root-public-key", "root-fingerprint",
-                   "standby-public-key", "standby-fingerprint"]
+                   "standby-public-key", "standby-fingerprint", "previous-list"]
 REVOCATION_FIELDS = ["format", "version", "root-generation", "issued"]
 
 
@@ -483,7 +502,7 @@ def sign_bytes(key: str, data: bytes, context: str, alg: str,
 class Trust:
     def __init__(self) -> None:
         self.generation = 1
-        self.root = b""
+        self.roots: dict[int, bytes] = {}  # every generation's root, for re-signing (cmd_resign)
         self.handover_digests: dict[str, str] = {}
         self.list_version = 0
         self.list_issued = date.min
@@ -528,8 +547,10 @@ def load_trust(trust_dir: Path, root_fp: str, standby_fp: str, state: dict, now:
     used = {root, standby}
     if len(used) != 2:
         raise Refusal("anchors.txt names the same key as root and standby")
+    trust.roots[1] = root
 
     # The handover chain: 2, 3, ... with no gap and nothing else in the folder.
+    pinned_lists: dict[int, str] = {}  # generation -> the SHA-384 of its last list, from the next handover
     hdir = trust_dir / "handovers"
     names: set[str] = set()
     if hdir.exists() or hdir.is_symlink():
@@ -557,6 +578,9 @@ def load_trust(trust_dir: Path, root_fp: str, standby_fp: str, state: dict, now:
             raise Refusal(f"{what} names generation {values['generation']}")
         if parse_date(values["date"], f"{what} date") > now:
             raise Refusal(f"{what} is dated in the future")
+        if not FINGERPRINT_RE.match(values["previous-list"]):
+            raise Refusal(f"{what} previous-list is not sha384:<96 hex>")
+        pinned_lists[g - 1] = values["previous-list"]
         trust.handover_digests[str(g)] = digest
         root = key_from_fields(values, "root-public-key", "root-fingerprint", ROOT_ALG, what)
         standby = key_from_fields(values, "standby-public-key", "standby-fingerprint", ROOT_ALG, what)
@@ -564,10 +588,10 @@ def load_trust(trust_dir: Path, root_fp: str, standby_fp: str, state: dict, now:
             raise Refusal(f"{what} reuses a key: every generation needs a new root and a new standby")
         used |= {root, standby}
         trust.generation = g
+        trust.roots[g] = root
     if trust.generation < state["root-generation"]:
         raise Refusal(f"the trust state reaches root generation {trust.generation}, but generation "
                       f"{state['root-generation']} has been seen: a handover was stripped")
-    trust.root = root
 
     # The Revocation list, by the newest root.
     data = read_small(trust_dir / "revocations.txt", MAX_TEXT, "Revocation list")
@@ -604,33 +628,59 @@ def load_trust(trust_dir: Path, root_fp: str, standby_fp: str, state: dict, now:
         trust.revoked_serials.add(int(parts[0]))
         trust.revoked_fps.add(parts[1])
         trust.revoked.add(f"{int(parts[0])} {parts[1]}")
-    # A revocation is for good: a later list of the same root that drops one (a re-issue typed
-    # without it) would quietly bring a withdrawn key back. A listed line revokes its serial and
-    # its fingerprint, each on its own (check_cert), so each must stay listed: a line whose serial
-    # changes would otherwise stop revoking the old serial. A new root's list starts afresh, and
-    # no certificate of the old root verifies under it.
-    if trust.generation == state["root-generation"]:
-        seen = [pair.split(" ") for pair in state["revoked"]]
-        dropped = sorted({f"serial {s}" for s, _ in seen if int(s) not in trust.revoked_serials}
-                         | {fp for _, fp in seen if fp not in trust.revoked_fps})
-        if dropped:
-            raise Refusal(f"the Revocation list version {trust.list_version} drops revoked keys "
-                          f"seen before ({', '.join(dropped)}): a revocation is never withdrawn. "
-                          "If the founders mean it, the only way on is to delete this state file, "
-                          "which also discards the rollback and handover history it holds "
-                          "(README.md)")
+    # A revocation is for good: a later list that drops one (a re-issue typed without it) would
+    # quietly bring a withdrawn key back. A listed line revokes its serial and its fingerprint,
+    # each on its own (check_cert), so each must stay listed: a line whose serial changes would
+    # otherwise stop revoking the old serial. A new root's list carries every entry of the old
+    # root's forward, so the current list names every key revoked
+    # in any generation, and resign reads only it. Checked against the state file, and against
+    # each older generation's last list, kept as revocations-<g>.txt, signed by root g and pinned
+    # by the SHA-384 in handover g+1, so an older, shorter list
+    # of that root cannot stand in for it.
+    older = []
+    for g in range(1, trust.generation):
+        what = f"generation {g}'s last Revocation list (revocations-{g}.txt)"
+        data = read_small(trust_dir / f"revocations-{g}.txt", MAX_TEXT, what)
+        if not verify_sig(trust.roots[g], data, read_small(trust_dir / f"revocations-{g}.txt.sig", MAX_SIG,
+                                                           what + " signature"), CTX_REVOCATION):
+            raise Refusal(f"{what} is not signed by the generation {g} root")
+        if not hmac.compare_digest("sha384:" + hashlib.sha384(data).hexdigest(), pinned_lists[g]):
+            raise Refusal(f"{what} is not the list handover {g + 1} names ({pinned_lists[g]})")
+        values, lines = parse_kv(data, REVOCATION_FIELDS, what, "ucslabs-release-revocation-v1", repeated="revoked")
+        if int_field(values, "root-generation", what) != g:
+            raise Refusal(f"{what} names root generation {values['root-generation']}")
+        for line in lines:
+            parts = line.split(" ", 3)
+            if len(parts) != 4 or not INT_RE.match(parts[0]) or not FINGERPRINT_RE.match(parts[1]):
+                raise Refusal(f"{what} has a malformed revoked line: {line!r}")
+            older.append(parts[:2])
+    seen = [pair.split(" ") for pair in state["revoked"]] + older
+    dropped = sorted({f"serial {s}" for s, _ in seen if int(s) not in trust.revoked_serials}
+                     | {fp for _, fp in seen if fp not in trust.revoked_fps})
+    if dropped:
+        raise Refusal(f"the Revocation list version {trust.list_version} drops revoked keys "
+                      f"seen before or revoked by an older root ({', '.join(dropped)}): a "
+                      "revocation is never withdrawn, and a new root's list carries the old one's forward. "
+                      "If the founders mean to withdraw one only the state holds, the only way on "
+                      "is to delete this state file, "
+                      "which also discards the rollback and handover history it holds "
+                      "(README.md)")
     return trust
 
 
-def check_cert(cert: bytes, cert_sig: bytes, trust: Trust, now: date, what: str) -> tuple[bytes, int]:
-    """The signing key (DER) a certificate vouches for, and its serial. Refuses a bad one."""
-    if not verify_sig(trust.root, cert, cert_sig, CTX_CERT):
-        raise Refusal(f"{what}: the certificate is not signed by the generation {trust.generation} root")
+def check_cert(cert: bytes, cert_sig: bytes, trust: Trust, now: date, what: str,
+               previous: bool = False) -> tuple[bytes, int]:
+    """The signing key (DER) a certificate vouches for, and its serial. Refuses a bad one. With
+    `previous` (a re-sign) the certificate is checked under the root of the generation it names,
+    and its dates and the Revocation list are ignored."""
     values, _ = parse_kv(cert, CERT_FIELDS, f"{what} certificate", "ucslabs-release-cert-v1")
     serial = int_field(values, "serial", what)
-    if int_field(values, "root-generation", what) != trust.generation:
-        raise Refusal(f"{what}: the certificate names root generation {values['root-generation']}, "
+    generation = int_field(values, "root-generation", what)
+    if generation != trust.generation and not (previous and generation in trust.roots):
+        raise Refusal(f"{what}: the certificate names root generation {generation}, "
                       f"not the newest, {trust.generation}")
+    if not verify_sig(trust.roots[generation], cert, cert_sig, CTX_CERT):
+        raise Refusal(f"{what}: the certificate is not signed by the generation {generation} root")
     if values["algorithm"] != SIGNING_ALG:
         raise Refusal(f"{what}: the certificate is for {values['algorithm']}, not {SIGNING_ALG}")
     der = key_from_fields(values, "public-key", "fingerprint", SIGNING_ALG, f"{what} certificate")
@@ -638,6 +688,8 @@ def check_cert(cert: bytes, cert_sig: bytes, trust: Trust, now: date, what: str)
     end = parse_date(values["not-after"], f"{what} not-after")
     if end < start or end > add_months(start, CERT_MAX_MONTHS):
         raise Refusal(f"{what}: the certificate's dates are not 0 to {CERT_MAX_MONTHS} months apart")
+    if previous:
+        return der, serial
     if not start <= now <= end:
         raise Refusal(f"{what}: today ({now}) is outside the certificate ({start} to {end})")
     if serial in trust.revoked_serials or values["fingerprint"] in trust.revoked_fps:
@@ -678,7 +730,7 @@ def check_provenance(data: bytes, own: str, entries: dict[str, str]) -> list[str
 
 
 def verify_set(project: str, files: dict[str, Path], trust: Trust, now: date,
-               only: set[str] | None) -> tuple[dict[str, str], list[str]]:
+               only: set[str] | None, previous: bool = False) -> tuple[dict[str, str], list[str]]:
     """Verify one project's set. Returns its manifest entries and the problems with its files."""
     paths = [files.get(n) for n in set_names(project)]
     for path, name in zip(paths, set_names(project)):
@@ -686,13 +738,18 @@ def verify_set(project: str, files: dict[str, Path], trust: Trust, now: date,
             raise Refusal(f"{project}: {name} is missing" + (" (unsigned)" if name.endswith("sig") else ""))
     m, m_sig, cert, cert_sig = paths
     signing, serial = check_cert(read_small(cert, MAX_TEXT, "certificate"),
-                                 read_small(cert_sig, MAX_SIG, "certificate signature"), trust, now, project)
+                                 read_small(cert_sig, MAX_SIG, "certificate signature"), trust, now, project,
+                                 previous)
     data = read_small(m, MAX_TEXT, "manifest")
     if not verify_sig(signing, data, read_small(m_sig, MAX_SIG, "signature"), CTX_MANIFEST):
         raise Refusal(f"{project}: the manifest signature does not verify with the certified key")
     entries = parse_manifest(data, project)
     errors: list[str] = []
     wanted = sorted(entries) if only is None else sorted(only)
+    prov = f"provenance-{project}.intoto.json"
+    if only is not None and all(n == prov or (n.startswith(f"sbom-{project}-") and n.endswith(".cdx.json"))
+                                for n in only):
+        errors.append(f"{project}: --only names no package, only the SBOM or the provenance")
     for name in wanted:
         if name not in entries:
             errors.append(f"{project}: {name} is not in the manifest")
@@ -700,7 +757,6 @@ def verify_set(project: str, files: dict[str, Path], trust: Trust, now: date,
             errors.append(f"{project}: {name} is in the manifest but missing")
         elif not hmac.compare_digest(sha384_file(files[name]), entries[name]):
             errors.append(f"{project}: {name} does not match the manifest (modified)")
-    prov = f"provenance-{project}.intoto.json"
     if prov in files:  # checked whenever present, --only or not
         if not hmac.compare_digest(sha384_file(files[prov]), entries[prov]):
             if prov in wanted:
@@ -711,7 +767,12 @@ def verify_set(project: str, files: dict[str, Path], trust: Trust, now: date,
             errors += [f"{project}: {e}" for e in check_provenance(
                 read_small(files[prov], MAX_TEXT, "provenance"), prov, entries)]
     if not errors:
-        print(f"{project}: {len(wanted)} files verified, signing key serial {serial}")
+        checked = sorted({*wanted, prov} if prov in files else set(wanted))
+        for name in checked:
+            print(f"{project}: checked {name}")
+        print(f"{project}: {len(checked)} files verified, signing key serial {serial}")
+        if only is not None:
+            print(f"{project}: {len(set(entries) - set(checked))} listed files not checked")
     return entries, errors
 
 
@@ -721,15 +782,19 @@ def save_state(path: Path, trust: Trust, state: dict) -> None:
            "root-generation": max(trust.generation, state["root-generation"]),
            "handovers": {**state["handovers"], **trust.handover_digests},
            "revoked": sorted(trust.revoked)}
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    tmp = None
     try:
+        fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
         with os.fdopen(fd, "w") as f:
             f.write(json.dumps(new, indent=1, sort_keys=True) + "\n")
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
+    except BaseException as exc:
+        if tmp is not None:
+            Path(tmp).unlink(missing_ok=True)
+        if isinstance(exc, OSError):  # a state file it cannot write is exit 2
+            raise UsageError(f"the state file {path} cannot be written: {exc.strerror}") from exc
         raise
 
 
@@ -740,21 +805,31 @@ def lock_state(path: Path):
         import fcntl  # Unix only: imported here so that a run without --state works on Windows
     except ImportError as exc:
         raise UsageError("--state needs Linux or macOS (its lock uses fcntl)") from exc
-
-    f = open(path.with_name(path.name + ".lock"), "a")
-    fcntl.flock(f, fcntl.LOCK_EX)
+    try:
+        f = open(path.with_name(path.name + ".lock"), "a")
+    except OSError as exc:
+        raise UsageError(f"the state file's lock {path}.lock cannot be written: {exc.strerror}") from exc
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX)
+    except OSError as exc:  # such as no locks on a network file system: exit 2, not a verdict
+        f.close()
+        raise UsageError(f"the state file's lock {path}.lock cannot be locked: {exc.strerror}") from exc
     return f
 
 
 # --- subcommands ------------------------------------------------------------------------------
 
 
-def cmd_verify(args: argparse.Namespace) -> int:
-    dist = a_dir(args.dist, "the Release")
-    trust_dir = a_dir(args.trust_state, "--trust-state")
+def pinned(args: argparse.Namespace) -> None:
     for flag in ("root_fingerprint", "standby_fingerprint"):
         if not FINGERPRINT_RE.match(getattr(args, flag)):
             raise UsageError(f"--{flag.replace('_', '-')} must be sha384:<96 lowercase hex digits>")
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    dist = a_dir(args.dist, "the Release")
+    trust_dir = a_dir(args.trust_state, "--trust-state")
+    pinned(args)
     if args.only and args.all:
         raise UsageError("--only goes with --project, not --all")
     if args.state and args.at_date:
@@ -763,10 +838,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     now = today(args)
     print(f"date used: {now} (UTC)")
     state_path = Path(args.state) if args.state else None
-    try:
-        lock = lock_state(state_path) if state_path is not None else None
-    except OSError as exc:
-        raise UsageError(f"the state file {state_path} cannot be locked: {exc.strerror or exc}") from exc
+    lock = lock_state(state_path) if state_path is not None else None
     state = load_state(state_path)
     if state_path is None:
         print("::warning title=Release manifest::no --state file: a rolled-back Revocation list or a "
@@ -778,10 +850,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     # The trust state verified: record it now, so a handover is remembered even when a Release
     # fails (as every Release does between a handover and its re-sign).
     if state_path is not None:
-        try:
-            save_state(state_path, trust, state)
-        except OSError as exc:
-            raise UsageError(f"the state file {state_path} cannot be written: {exc.strerror or exc}") from exc
+        save_state(state_path, trust, state)
         lock.close()
     print(f"root generation {trust.generation}; Revocation list version {trust.list_version}, "
           f"issued {trust.list_issued}")
@@ -851,6 +920,56 @@ def cmd_make(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_resign(args: argparse.Namespace) -> int:
+    """Check a published set for re-signing and copy what the new set lists into --out."""
+    published = a_dir(args.published, "the published set")
+    trust_dir = a_dir(args.trust_state, "--trust-state")
+    project = project_arg(args.project)
+    pinned(args)
+    now = today(args)
+    print(f"date used: {now} (UTC)")
+    # No state file: the sign job starts fresh each time, and verifies the new set afterwards.
+    trust = load_trust(trust_dir, args.root_fingerprint, args.standby_fingerprint, load_state(None), now)
+    files, errors = scan(published)
+    entries, found = verify_set(project, files, trust, now, None, previous=True)
+    errors += found + [f"{n} is not in the set of {project} (unapproved)" for n in sorted(files)
+                       if n not in entries and n not in set_names(project)]
+    if errors:
+        raise Refusal("\n".join(["the published set does not verify against its own signature: "
+                                 "it is not re-signed", *errors]))
+    take = {n: files[n] for n in entries}
+    if args.rebuild is None:
+        # A revoked key may have signed a swapped file: only a rebuild can vouch for its set.
+        cert, _ = parse_kv(read_small(files[set_names(project)[2]], MAX_TEXT, "certificate"), CERT_FIELDS,
+                           "the certificate", "ucslabs-release-cert-v1")
+        if int(cert["serial"]) in trust.revoked_serials or cert["fingerprint"] in trust.revoked_fps:
+            raise Refusal(f"{project}: the set was signed by a revoked key (serial {cert['serial']}): "
+                          "re-sign it as after a leak (resign=leak), with a rebuild")
+    if args.rebuild is not None:
+        def own(n: str) -> bool:  # what records the run, not the build: never compared
+            return n == f"provenance-{project}.intoto.json" or (n.startswith(f"sbom-{project}-") and n.endswith(".cdx.json"))
+        rebuilt, problems = scan(a_dir(args.rebuild, "--rebuild"))
+        old = {n: d for n, d in entries.items() if not own(n)}
+        new = {n: sha384_file(p) for n, p in rebuilt.items() if not own(n)}
+        problems += [f"{n} differs from the rebuild" if n in old and n in new else
+                     f"{n} is not in the rebuild" if n in old else f"{n} is in the rebuild only"
+                     for n in sorted(old.keys() | new.keys()) if old.get(n) != new.get(n)]
+        if problems:
+            raise Refusal("\n".join([f"after a leak, the packages of {project} must be exactly the "
+                                     "rebuild's: they are not, so the set is not re-signed. This is a "
+                                     "second incident: withdraw the set", *problems]))
+        take = {**{n: files[n] for n in old}, **{n: p for n, p in rebuilt.items() if own(n)}}  # not |: Python 3.8
+    out = Path(args.out)
+    try:
+        out.mkdir()
+    except FileExistsError as exc:
+        raise UsageError(f"--out {args.out} exists: the new set is written to a new folder") from exc
+    for name, path in sorted(take.items()):
+        shutil.copyfile(path, out / name)
+    print(f"{project}: the published set may be re-signed; {len(take)} files copied to {out}")
+    return 0
+
+
 def cmd_sign(args: argparse.Namespace) -> int:
     """Sign a made manifest with the Release signing key, and add its certificate."""
     dist = a_dir(args.dist, "the Release")
@@ -865,6 +984,8 @@ def cmd_sign(args: argparse.Namespace) -> int:
     cert_sig = read_small(Path(args.cert_sig), MAX_SIG, "certificate signature")
     values, _ = parse_kv(cert, CERT_FIELDS, "the certificate", "ucslabs-release-cert-v1")
     cert_key = key_from_fields(values, "public-key", "fingerprint", SIGNING_ALG, "the certificate")
+    int_field(values, "serial", "the certificate")
+    int_field(values, "root-generation", "the certificate")
     if values["algorithm"] != SIGNING_ALG:
         raise Refusal(f"the certificate is for {values['algorithm']}, not {SIGNING_ALG}")
     if len(cert_sig) != SIG_LEN[ROOT_ALG]:
@@ -946,9 +1067,10 @@ def cmd_cert(args: argparse.Namespace) -> int:
 
 
 def cmd_revocations(args: argparse.Namespace) -> int:
+    generation = checked_int(args.generation, "--generation")
     text = ("format: ucslabs-release-revocation-v1\n"
             f"version: {checked_int(args.version, '--version')}\n"
-            f"root-generation: {checked_int(args.generation, '--generation')}\n"
+            f"root-generation: {generation}\n"
             f"issued: {checked_date(args.issued, '--issued')}\n")
     for line in args.revoke or []:
         parts = line.split(" ", 3)
@@ -958,6 +1080,25 @@ def cmd_revocations(args: argparse.Namespace) -> int:
             raise UsageError(f"--revoke {line!r} is not '<serial> sha384:<hex> <date> <reason>'")
         checked_date(parts[2], "--revoke's date")
         text += f"revoked: {line}\n"
+    # Carry forward: from generation 2 the list must repeat every
+    # serial and fingerprint of the last list before it. Its signature is verify's to check.
+    if args.previous is None and generation > 1:
+        raise UsageError("--previous (the last Revocation list before this one) is required from generation 2")
+    if args.previous is not None:
+        try:
+            values, lines = parse_kv(Path(args.previous).read_bytes(), REVOCATION_FIELDS, "--previous",
+                                     "ucslabs-release-revocation-v1", repeated="revoked")
+        except (OSError, Refusal) as exc:
+            raise UsageError(f"--previous {args.previous} is not a Revocation list") from exc
+        if values["root-generation"] not in (str(generation), str(generation - 1)):
+            raise UsageError("--previous must be a list of this generation or the one before")
+        new = [line.split(" ", 2) for line in args.revoke or []]
+        old = [line.split(" ", 2) + ["", ""] for line in lines]
+        dropped = sorted({f"serial {o[0]}" for o in old if o[0] not in {n[0] for n in new}}
+                         | {o[1] or repr(o[0]) for o in old if o[1] not in {n[1] for n in new}})
+        if dropped:
+            raise UsageError(f"the list drops what --previous revokes ({', '.join(dropped)}): "
+                             "carry every revoked line forward")
     write_signed(args.out, text, args.root_key, CTX_REVOCATION)
     return 0
 
@@ -968,10 +1109,19 @@ def cmd_handover(args: argparse.Namespace) -> int:
         raise UsageError("--generation must be 2 or more (generation 1 is anchors.txt)")
     root_b64, root_fp = public_key(args.root_public, ROOT_ALG)
     sb_b64, sb_fp = public_key(args.standby_public, ROOT_ALG)
+    if root_fp == sb_fp:
+        raise UsageError("--root-public and --standby-public are the same key")
     text = ("format: ucslabs-release-root-handover-v1\n"
             f"generation: {generation}\ndate: {checked_date(args.date, '--date')}\n"
             f"root-public-key: {root_b64}\nroot-fingerprint: {root_fp}\n"
             f"standby-public-key: {sb_b64}\nstandby-fingerprint: {sb_fp}\n")
+    # The old generation's last Revocation list, pinned by its SHA-384.
+    try:
+        data = Path(args.previous_list).read_bytes()
+        parse_kv(data, REVOCATION_FIELDS, "--previous-list", "ucslabs-release-revocation-v1", repeated="revoked")
+    except (OSError, Refusal) as exc:
+        raise UsageError(f"--previous-list {args.previous_list} is not a Revocation list") from exc
+    text += f"previous-list: sha384:{hashlib.sha384(data).hexdigest()}\n"
     write_signed(args.out, text, args.standby_key, CTX_HANDOVER)
     return 0
 
@@ -979,9 +1129,12 @@ def cmd_handover(args: argparse.Namespace) -> int:
 def cmd_anchors(args: argparse.Namespace) -> int:
     root_b64, root_fp = public_key(args.root_public, ROOT_ALG)
     sb_b64, sb_fp = public_key(args.standby_public, ROOT_ALG)
-    Path(args.out).write_text("format: ucslabs-release-anchors-v1\n"
-                              f"root-public-key: {root_b64}\nroot-fingerprint: {root_fp}\n"
-                              f"standby-public-key: {sb_b64}\nstandby-fingerprint: {sb_fp}\n")
+    if root_fp == sb_fp:
+        raise UsageError("--root-public and --standby-public are the same key")
+    # Bytes, not text: write_text would write CRLF on Windows, which verify refuses.
+    Path(args.out).write_bytes(("format: ucslabs-release-anchors-v1\n"
+                                f"root-public-key: {root_b64}\nroot-fingerprint: {root_fp}\n"
+                                f"standby-public-key: {sb_b64}\nstandby-fingerprint: {sb_fp}\n").encode())
     print(f"wrote {args.out}")
     return 0
 
@@ -1008,6 +1161,12 @@ def main() -> int:
     p = sub.add_parser("make")
     p.add_argument("dist")
     p.add_argument("--project", required=True)
+    p = sub.add_parser("resign")
+    p.add_argument("published")
+    for flag in ("--project", "--trust-state", "--root-fingerprint", "--standby-fingerprint", "--out"):
+        p.add_argument(flag, required=True)
+    p.add_argument("--rebuild")
+    p.add_argument("--at-date")
     p = sub.add_parser("sign")
     p.add_argument("dist")
     for flag in ("--project", "--key", "--cert", "--cert-sig"):
@@ -1022,8 +1181,10 @@ def main() -> int:
     for flag in ("--root-key", "--version", "--generation", "--issued", "--out"):
         p.add_argument(flag, required=True)
     p.add_argument("--revoke", action="append")
+    p.add_argument("--previous")
     p = sub.add_parser("handover")
-    for flag in ("--standby-key", "--generation", "--date", "--root-public", "--standby-public", "--out"):
+    for flag in ("--standby-key", "--generation", "--date", "--root-public", "--standby-public",
+                 "--previous-list", "--out"):
         p.add_argument(flag, required=True)
     p = sub.add_parser("anchors")
     for flag in ("--root-public", "--standby-public", "--out"):
@@ -1031,7 +1192,7 @@ def main() -> int:
     p = sub.add_parser("fingerprint")
     p.add_argument("key")
     args = parser.parse_args()
-    handler = {"verify": cmd_verify, "make": cmd_make, "sign": cmd_sign, "cert": cmd_cert,
+    handler = {"verify": cmd_verify, "make": cmd_make, "resign": cmd_resign, "sign": cmd_sign, "cert": cmd_cert,
                "revocations": cmd_revocations, "handover": cmd_handover, "anchors": cmd_anchors,
                "fingerprint": cmd_fingerprint}
     try:
@@ -1043,7 +1204,7 @@ def main() -> int:
     except UsageError as exc:
         print(f"::error title=Release manifest::{exc}", file=sys.stderr)
         return 2
-    except OSError as exc:  # an unreadable file or folder, or an unwritable state file
+    except OSError as exc:  # an unreadable file or folder
         print(f"::error title=Release manifest::{exc.filename or ''}: {exc.strerror or exc}", file=sys.stderr)
         return 1
     except Exception as exc:  # a bug: never reported as a refusal

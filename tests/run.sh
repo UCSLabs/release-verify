@@ -45,6 +45,8 @@ mkdir "$k"
 openssl genpkey -algorithm SLH-DSA-SHA2-256s -out "$k/root.pem"
 openssl genpkey -algorithm SLH-DSA-SHA2-256s -out "$k/standby.pem"
 openssl genpkey -algorithm SLH-DSA-SHA2-256s -out "$k/other.pem"
+openssl genpkey -algorithm SLH-DSA-SHA2-256s -out "$k/root2.pem"
+openssl genpkey -algorithm SLH-DSA-SHA2-256s -out "$k/standby2.pem"
 openssl genpkey -algorithm ML-DSA-87 -out "$k/signing.pem"
 openssl genpkey -algorithm ML-DSA-87 -out "$k/signing2.pem"
 openssl genpkey -algorithm ML-DSA-65 -out "$k/mldsa65.pem"
@@ -93,11 +95,40 @@ cp -r "$tmp/t-good" "$tmp/t-key-swap"
 py anchors --root-public "$k/other.pem" --standby-public "$k/standby.pem" --out "$tmp/t-key-swap/anchors.txt"
 sed -i "s/^root-fingerprint: .*/root-fingerprint: $root_fp/" "$tmp/t-key-swap/anchors.txt"
 
+# gen2 <dir> <generation 1's last list: revoke line or ""> <generation 2's list: revoke line or "">:
+# a trust state after the handover to generation 2. Generation 1's last list is kept as
+# revocations-1.txt, and the handover pins it by its SHA-384. The generation-2 list is made with
+# --previous of an empty generation-1 list, so that the tool lets it drop what revocations-1.txt
+# revokes: the verifier must still refuse that.
+gen2() {
+  local dir=$1 old=() new=()
+  [ -z "$2" ] || old=(--revoke "$2")
+  [ -z "$3" ] || new=(--revoke "$3")
+  trust "$dir" 1 "$(day -3)" "${old[@]}"
+  mv "$dir/revocations.txt" "$dir/revocations-1.txt"
+  mv "$dir/revocations.txt.sig" "$dir/revocations-1.txt.sig"
+  mkdir "$dir/handovers"
+  py handover --standby-key "$k/standby.pem" --generation 2 --date "$(day -2)" --root-public "$k/root2.pem" \
+    --standby-public "$k/standby2.pem" --previous-list "$dir/revocations-1.txt" --out "$dir/handovers/2.txt"
+  py revocations --root-key "$k/root.pem" --version 1 --generation 1 --issued "$(day -3)" --out "$tmp/empty-1.txt"
+  py revocations --root-key "$k/root2.pem" --version 1 --generation 2 --issued "$(day -1)" \
+    --previous "$tmp/empty-1.txt" --out "$dir/revocations.txt" "${new[@]}"
+}
+old_line="5 $zero_fp $(day -3) test: generation 1 withdrew it"
+gen2 "$tmp/t-gen2" "$old_line" "$old_line"
+gen2 "$tmp/t-gen2-dropped" "$old_line" ""
+# Generation 1's last list swapped for another that root signed: the handover pins the one it named.
+cp -r "$tmp/t-gen2" "$tmp/t-gen2-swapped"
+py revocations --root-key "$k/root.pem" --version 2 --generation 1 --issued "$(day -3)" \
+  --out "$tmp/t-gen2-swapped/revocations-1.txt" --revoke "$old_line"
+
 # --- Releases of a test project, `demo` ---------------------------------------------------------
 py cert --root-key "$k/root.pem" --signing-public "$k/signing.pem" --serial 1 --generation 1 \
   --not-before "$(day -30)" --not-after "$(day 300)" --out "$tmp/good.cert"
 py cert --root-key "$k/root.pem" --signing-public "$k/signing.pem" --serial 2 --generation 1 \
   --not-before "$(day -400)" --not-after "$(day -10)" --out "$tmp/expired.cert"
+py cert --root-key "$k/root2.pem" --signing-public "$k/signing.pem" --serial 3 --generation 2 \
+  --not-before "$(day -2)" --not-after "$(day 300)" --out "$tmp/gen2.cert"
 
 subject() { printf '{"name": "%s", "digest": {"sha384": "%s"}}' "$2" "$(sha384sum < "$1/$2" | cut -d' ' -f1)"; }
 # release <dir> <cert> <date to sign at> [subjects]: subjects is "both" (default) or "package":
@@ -117,6 +148,7 @@ release() {
 release "$tmp/r-good" "$tmp/good.cert" "$today"
 release "$tmp/r-expired" "$tmp/expired.cert" "$(day -20)"
 release "$tmp/r-provenance-short" "$tmp/good.cert" "$today" package
+release "$tmp/r-gen2" "$tmp/gen2.cert" "$today"
 cp -r "$tmp/r-good" "$tmp/r-tampered"
 echo tampered >> "$tmp/r-tampered/demo-1.0.0.rpm"
 cp -r "$tmp/r-good" "$tmp/r-stray"
@@ -258,6 +290,21 @@ limit "manifest without an SBOM" "$tmp/r-no-sbom" "$tmp/t-good" "the manifest do
 limit "provenance does not cover the SBOM" "$tmp/r-provenance-short" "$tmp/t-good" \
   "sbom-demo-1.0.0.cdx.json is in the manifest but provenance-demo.intoto.json does not cover it"
 
+# A root handover, and the revocations generation 1 made: a new root's list carries them forward.
+expect 0 "verifier: generation 2 through a handover" "verified" verify "$tmp/r-gen2" "$tmp/t-gen2"
+expect 1 "verifier: generation 2 with a certificate of generation 1" "names root generation 1" \
+  verify "$tmp/r-good" "$tmp/t-gen2"
+expect 1 "verifier: generation 2's list drops a generation-1 revocation" "revoked by an older root (serial 5" \
+  verify "$tmp/r-gen2" "$tmp/t-gen2-dropped"
+expect 1 "verifier: generation 1's last list is not the one the handover pins" "is not the list handover 2 names" \
+  verify "$tmp/r-gen2" "$tmp/t-gen2-swapped"
+expect 2 "revocations: generation 2 without --previous" "--previous (the last Revocation list before this one) is required" \
+  python3 "$repo/release-manifest.py" revocations --root-key "$k/root2.pem" --version 2 --generation 2 \
+  --issued "$today" --out "$tmp/no-previous.txt"
+expect 2 "revocations: a list that drops what --previous revokes" "carry every revoked line forward" \
+  python3 "$repo/release-manifest.py" revocations --root-key "$k/root2.pem" --version 2 --generation 2 \
+  --issued "$today" --previous "$tmp/t-gen2/revocations-1.txt" --out "$tmp/dropped.txt"
+
 # --state.
 expect 0 "verifier: --state records list version 2" "verified" \
   verify_now "$tmp/r-good" "$tmp/t-v2" --state "$tmp/state.json"
@@ -266,7 +313,7 @@ expect 1 "verifier: --state refuses list rolled back to version 1" "older than v
 expect 0 "openssl:  list rolled back to version 1 (a stated limit)" "" steps "$tmp/r-good" "$tmp/t-good"
 expect 2 "verifier: --state with --at-date" "--state goes with today's date, not --at-date" \
   verify "$tmp/r-good" "$tmp/t-v2" --state "$tmp/state-at-date.json"
-expect 2 "verifier: --state that cannot be locked" "cannot be locked" \
+expect 2 "verifier: --state that cannot be locked" "state file's lock" \
   verify_now "$tmp/r-good" "$tmp/t-v2" --state "$tmp/r-good/demo-1.0.0.rpm/state.json"
 expect 2 "verifier: --state that cannot be written" "cannot be written: no space (test)" \
   patched 'import tempfile; tempfile.mkstemp = lambda **_: (_ for _ in ()).throw(OSError(28, "no space (test)"))' \

@@ -31,9 +31,15 @@ Release:
 - `anchors.txt`: the generation-1 Release root key and Standby root key, each with its
   `sha384:` fingerprint.
 - `handovers/<n>.txt` and `.sig`: one per root change, generation 2 onward, signed by the
-  previous generation's Standby root key.
+  previous generation's Standby root key. Its `previous-list:` field is the SHA-384 of the
+  previous generation's last Revocation list.
 - `revocations.txt` and `.sig`: the Revocation list, signed by the newest root and re-issued
-  every month. A certificate whose serial or fingerprint it lists is refused.
+  every month. A certificate whose serial or fingerprint it lists is refused. A new root's list
+  carries forward every serial and fingerprint the older roots revoked: a revocation is never
+  withdrawn.
+- `revocations-<g>.txt` and `.sig`: for each older generation `g`, its last Revocation list,
+  signed by root `g` and pinned by `previous-list:` in handover `g+1`. The verifier refuses a
+  current list that drops anything they revoke.
 
 The generation-1 root and standby fingerprints also travel outside GitHub. Take them from there,
 never from this repository or from a Release: they are what makes this trust state trustworthy.
@@ -87,9 +93,15 @@ and each set it checked. It warns when the list is more than 35 days old and ref
 A Release verifies only while its certificate is valid. It says the files are ours and their key
 is not withdrawn, not that they are the newest: choosing the version is your installer's job.
 
-The other subcommands (`make`, `sign`, `cert`, `revocations`, `handover`, `anchors`,
+The other subcommands (`make`, `sign`, `resign`, `cert`, `revocations`, `handover`, `anchors`,
 `fingerprint`) are the release pipeline's and the offline key ceremony's tools; the tests use them
-with throwaway keys. The file's header describes them all.
+with throwaway keys. The file's header describes them all. From generation 2, `revocations` needs
+`--previous` (the last list before the new one) and refuses a list that drops what it revokes;
+`handover` needs `--previous-list` (the old generation's last list), whose SHA-384 it writes as
+`previous-list:`.
+
+`release-manifest.py` is a copy of the release pipeline's own, with internal references taken
+out and nothing else changed; the pipeline checks that the two stay the same.
 
 ## Verify by hand with `openssl`
 
