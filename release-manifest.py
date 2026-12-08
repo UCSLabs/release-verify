@@ -81,8 +81,9 @@ OpenSSL do.
 
 --at-date replaces today's date (UTC) for tests and audits; the date used is always printed.
 
-Exit 0: verified. Exit 1: refused. Exit 2: usage or input error.
-Needs OpenSSL 3.5 or later on PATH. Python standard library only.
+Exit 0: verified. Exit 1: refused. Exit 2: usage or input error. Exit 3: internal error (a bug,
+never a verdict).
+Needs Python 3.8 or later (standard library only) and OpenSSL 3.5 or later on PATH.
 """
 
 from __future__ import annotations
@@ -99,6 +100,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import traceback
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -438,7 +440,8 @@ def public_der(path: str, passin: list[str] | None = None) -> bytes:
         done = run_openssl(["pkey", *extra, "-in", path, "-pubout", "-outform", "DER"])
         if done.returncode == 0:
             return done.stdout
-    raise UsageError(f"{path} is not a key OpenSSL can read")
+    raise UsageError(f"{path} is not a key OpenSSL can read"
+                     + (", or the passphrase is wrong" if passin else ""))
 
 
 def verify_sig(der: bytes, data: bytes, sig: bytes, context: str) -> bool:
@@ -731,7 +734,10 @@ def save_state(path: Path, trust: Trust, state: dict) -> None:
 def lock_state(path: Path):
     """An exclusive lock on `<state>.lock`, held from reading the state file to writing it, so two
     runs that share one state file cannot write back each other's older values."""
-    import fcntl  # Unix only: imported here so that a run without --state works on Windows
+    try:
+        import fcntl  # Unix only: imported here so that a run without --state works on Windows
+    except ImportError as exc:
+        raise UsageError("--state needs Linux or macOS (its lock uses fcntl)") from exc
 
     f = open(path.with_name(path.name + ".lock"), "a")
     fcntl.flock(f, fcntl.LOCK_EX)
@@ -1029,6 +1035,10 @@ def main() -> int:
     except OSError as exc:  # an unreadable file or folder, or an unwritable state file
         print(f"::error title=Release manifest::{exc.filename or ''}: {exc.strerror or exc}", file=sys.stderr)
         return 1
+    except Exception as exc:  # a bug: never reported as a refusal
+        traceback.print_exc()
+        print(f"::error title=Release manifest::internal error, not a verdict: {exc!r}", file=sys.stderr)
+        return 3
 
 
 if __name__ == "__main__":

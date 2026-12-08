@@ -40,8 +40,9 @@ never from this repository or from a Release: they are what makes this trust sta
 
 ## Verify with the verifier
 
-Needs Python 3 (standard library only) and the OpenSSL 3.5 or later command line on `PATH`.
-`--state` needs Linux or macOS.
+Needs Python 3.8 or later (standard library only; CI uses AlmaLinux 10's Python 3.12) and the
+OpenSSL 3.5 or later command line on `PATH`. `--state` needs Linux or macOS; on Windows the
+verifier refuses it with exit 2.
 
 Download the Release's files into an empty folder, clone this repository, then:
 
@@ -59,7 +60,8 @@ python3 release-manifest.py verify <release folder> --project <project> \
 - `--state <file>` is strongly recommended. It records the Revocation list version, the root
   generation and the root handovers seen, so a later run refuses a rolled-back list or a stripped
   handover. Without it a rollback inside 45 days cannot be seen, and the verifier warns. Give
-  each machine or runner its own file, and do not run two checks on one file at once.
+  each machine or runner its own file. Runs that share one file wait for each other: each holds
+  a lock on `<state>.lock`, a file the verifier creates next to it.
 - `--at-date YYYY-MM-DD` checks as of another day (UTC) instead of today, for tests and audits.
 
 It prints the date it used, the root generation, the Revocation list's version and issue date,
@@ -70,6 +72,7 @@ and each set it checked. It warns when the list is more than 35 days old and ref
 | 0 | Verified |
 | 1 | Refused: one `::error` line per reason |
 | 2 | Usage or input error, including a state file that cannot be read, parsed or written |
+| 3 | Internal error: a bug in the verifier, never a verdict. Report it |
 
 A Release verifies only while its certificate is valid. It says the files are ours and their key
 is not withdrawn, not that they are the newest: choosing the version is your installer's job.
@@ -84,9 +87,11 @@ For one project's set, with OpenSSL 3.5 or later, bash and GNU coreutils (Linux)
 check:
 
 - the root key in `anchors.txt` against the root fingerprint you obtained outside GitHub;
-- the certificate's signature against that root key, its algorithm, and its dates against today;
-- the Revocation list's signature against the root key, that it is at most 45 days old, and that
-  neither the certificate's serial nor its fingerprint is on it;
+- the certificate's signature against that root key, its algorithm and fingerprint against the
+  key it holds, and its dates (strict `YYYY-MM-DD`) against today;
+- the Revocation list's signature against the root key, that its issue date is strict
+  `YYYY-MM-DD` and at most 45 days old, and that neither the certificate's serial nor its
+  fingerprint is on it;
 - the manifest's signature against the certified key;
 - each listed file's SHA-384.
 
@@ -101,15 +106,18 @@ They do **not** check, and only the verifier does:
   only files the manifest lists, and install nothing else.
 - **The SBOM and provenance.** They do not check that the manifest lists them, or that the
   provenance covers the manifest.
-- **Strict formats.** They read fields with `sed` and do not refuse unknown, repeated or
-  out-of-order fields, a certificate longer than 13 months, or a malformed `revoked:` line.
+- **Strict formats.** They read fields with `sed` and do not refuse unknown or out-of-order
+  fields, a certificate longer than 13 months, the root generation a certificate or list names,
+  or a malformed `revoked:` line.
 - **The standby key**, the 35-day warning, and the algorithm of the root key in `anchors.txt`
   (the pinned fingerprint fixes the root key itself).
 
 Set `rel` (the Release folder), `p` (the project), `trust` (the trust state folder), both folders
 as absolute paths, and `root_fp` (`sha384:<hex>`, from outside GitHub). Then start `bash` and
-paste the block. `set -e` ends that shell at the first failed check; the last line prints `all
-checks passed`. CI runs this exact block against test Releases.
+paste the block. The first failed check prints `refused: <step>: <reason>` and ends that shell.
+The Release passes only if the last line printed is `all checks passed`: anything else, a
+message or none, means refused. CI runs this exact block against test Releases, each refusal
+case checked for its step's message.
 
 <!-- openssl-steps:start -->
 ```bash
@@ -118,34 +126,53 @@ cd "$(mktemp -d)"
 today=$(date -u +%F)
 field() { sed -n "s/^$1: //p" "$2"; }
 context() { echo "context-string:ucslabs-release-$1-v1"; }
+refuse() { echo "refused: $*" >&2; exit 1; }
+# A strict YYYY-MM-DD date: `date -d` alone would take "", "today" or "1 day ago".
+a_date() { [[ $1 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && date -u -d "$1" +%s > /dev/null; }
+fp_of() { echo "sha384:$(openssl dgst -sha384 -r "$1" | cut -d' ' -f1)"; }
 
 # 1. The root key: generation 1 only, matching the fingerprint you obtained outside GitHub.
-if [ -e "$trust/handovers" ]; then echo "a root handover exists: use the verifier"; exit 1; fi
-[ "$(field root-fingerprint "$trust/anchors.txt")" = "$root_fp" ]
-field root-public-key "$trust/anchors.txt" | base64 -d > root.der
-[ "sha384:$(openssl dgst -sha384 -r root.der | cut -d' ' -f1)" = "$root_fp" ]
+[ ! -e "$trust/handovers" ] || refuse "step 1: a root handover exists: use the verifier"
+[ "$(field root-fingerprint "$trust/anchors.txt")" = "$root_fp" ] \
+  || refuse "step 1: anchors.txt's root fingerprint is not the one you obtained"
+field root-public-key "$trust/anchors.txt" | base64 -d > root.der \
+  || refuse "step 1: anchors.txt's root key is not base64"
+[ "$(fp_of root.der)" = "$root_fp" ] || refuse "step 1: anchors.txt's root key does not match its fingerprint"
 
-# 2. The certificate: signed by the root, for ML-DSA-87, valid today.
+# 2. The certificate: signed by the root, for an ML-DSA-87 key that matches its fingerprint,
+#    valid today.
 cert="$rel/SHA384SUMS-$p.cert"
 openssl pkeyutl -verify -pubin -keyform DER -inkey root.der -rawin -in "$cert" \
-  -sigfile "$cert.sig" -pkeyopt "$(context cert)"
-[ "$(field algorithm "$cert")" = ML-DSA-87 ]
-[[ ! $today < $(field not-before "$cert") && ! $today > $(field not-after "$cert") ]]
+  -sigfile "$cert.sig" -pkeyopt "$(context cert)" || refuse "step 2: the certificate is not signed by the root"
+[ "$(field algorithm "$cert")" = ML-DSA-87 ] || refuse "step 2: the certificate is not for ML-DSA-87"
+field public-key "$cert" | base64 -d > signing.der || refuse "step 2: the certificate's key is not base64"
+[ "$(openssl pkey -pubin -inform DER -in signing.der -noout -text_pub | head -n 1)" = 'ML-DSA-87 Public-Key:' ] \
+  || refuse "step 2: the certified key is not ML-DSA-87"
+[ "$(fp_of signing.der)" = "$(field fingerprint "$cert")" ] \
+  || refuse "step 2: the certificate's key does not match its fingerprint"
+not_before=$(field not-before "$cert") not_after=$(field not-after "$cert")
+a_date "$not_before" || refuse "step 2: the certificate's not-before is not YYYY-MM-DD"
+a_date "$not_after" || refuse "step 2: the certificate's not-after is not YYYY-MM-DD"
+[[ ! $today < $not_before && ! $today > $not_after ]] \
+  || refuse "step 2: today is outside the certificate ($not_before to $not_after)"
 
 # 3. The Revocation list: signed by the root, 0 to 45 days old, not listing this key.
 list="$trust/revocations.txt"
 openssl pkeyutl -verify -pubin -keyform DER -inkey root.der -rawin -in "$list" \
-  -sigfile "$list.sig" -pkeyopt "$(context revocation)"
-age=$(( ($(date -u -d "$today" +%s) - $(date -u -d "$(field issued "$list")" +%s)) / 86400 ))
-(( age >= 0 && age <= 45 ))
+  -sigfile "$list.sig" -pkeyopt "$(context revocation)" || refuse "step 3: the Revocation list is not signed by the root"
+issued=$(field issued "$list")
+a_date "$issued" || refuse "step 3: the Revocation list's issued date is not YYYY-MM-DD"
+age=$(( ($(date -u -d "$today" +%s) - $(date -u -d "$issued" +%s)) / 86400 ))
+(( age >= 0 && age <= 45 )) || refuse "step 3: the Revocation list is $age days old (0 to 45 allowed)"
 awk -v s="$(field serial "$cert")" -v f="$(field fingerprint "$cert")" \
-  '$1 == "revoked:" && ($2 == s || $3 == f) { print "revoked: " $0; bad = 1 } END { exit bad }' "$list"
+  '$1 == "revoked:" && ($2 == s || $3 == f) { print "revoked: " $0; bad = 1 } END { exit bad }' "$list" \
+  || refuse "step 3: the certificate's key is on the Revocation list"
 
 # 4. The manifest: signed by the certified key, and every listed file matches it.
-field public-key "$cert" | base64 -d > signing.der
 openssl pkeyutl -verify -pubin -keyform DER -inkey signing.der -rawin -in "$rel/SHA384SUMS-$p" \
-  -sigfile "$rel/SHA384SUMS-$p.sig" -pkeyopt "$(context manifest)"
-(cd "$rel" && sha384sum --strict -c "SHA384SUMS-$p")
+  -sigfile "$rel/SHA384SUMS-$p.sig" -pkeyopt "$(context manifest)" \
+  || refuse "step 4: the manifest is not signed by the certified key"
+(cd "$rel" && sha384sum --strict -c "SHA384SUMS-$p") || refuse "step 4: a listed file is missing or differs"
 echo "all checks passed"
 ```
 <!-- openssl-steps:end -->

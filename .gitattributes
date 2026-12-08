@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# Signed files: the signature covers their exact bytes, so no checkout may rewrite them.
+release-trust/** -text

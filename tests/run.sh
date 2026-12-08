@@ -3,7 +3,7 @@
 # Releases made here. TEST ONLY: every key is generated for this run in a temporary folder and
 # deleted with it, so every fingerprint printed here is throwaway, never the Release root.
 #
-# Needs OpenSSL 3.5 or later, Python 3, bash and GNU coreutils. Exit 0 when every case passes.
+# Needs OpenSSL 3.5 or later, Python 3.8 or later, bash and GNU coreutils. Exit 0 when every case passes.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -19,15 +19,21 @@ steps_block=$(sed -n '/^<!-- openssl-steps:start -->$/,/^<!-- openssl-steps:end 
   | sed '/^<!--/d; /^```/d')
 [ -n "$steps_block" ] || { echo "README.md has no openssl-steps block"; exit 1; }
 
-# expect <exit code> <case> <command...>: the command must exit with exactly that code.
+# expect <exit code> <case> <text> <command...>: the command must exit with exactly that code,
+# never print a Python traceback, and, when <text> is not empty, print <text>: the reason this case
+# exists, so that a refusal for some other reason (or a crash) does not pass.
 expect() {
-  local want=$1 name=$2 got=0
-  shift 2
+  local want=$1 name=$2 text=$3 got=0 why=""
+  shift 3
   "$@" > "$tmp/out" 2>&1 || got=$?
-  if [ "$got" = "$want" ]; then
+  if [ "$got" != "$want" ]; then why="exit $got, expected $want"
+  elif grep -q Traceback "$tmp/out"; then why="a Python traceback"
+  elif [ -n "$text" ] && ! grep -qF -- "$text" "$tmp/out"; then why="no '$text' in the output"
+  fi
+  if [ -z "$why" ]; then
     echo "ok   $name"
   else
-    echo "FAIL $name: exit $got, expected $want"
+    echo "FAIL $name: $why"
     sed 's/^/     /' "$tmp/out"
     fails=$((fails + 1))
   fi
@@ -38,10 +44,22 @@ k="$tmp/keys"
 mkdir "$k"
 openssl genpkey -algorithm SLH-DSA-SHA2-256s -out "$k/root.pem"
 openssl genpkey -algorithm SLH-DSA-SHA2-256s -out "$k/standby.pem"
+openssl genpkey -algorithm SLH-DSA-SHA2-256s -out "$k/other.pem"
 openssl genpkey -algorithm ML-DSA-87 -out "$k/signing.pem"
+openssl genpkey -algorithm ML-DSA-87 -out "$k/signing2.pem"
+openssl genpkey -algorithm ML-DSA-65 -out "$k/mldsa65.pem"
+openssl pkey -in "$k/signing.pem" -aes256 -passout pass:test-only -out "$k/signing-encrypted.pem"
 root_fp=$(python3 "$repo/release-manifest.py" fingerprint "$k/root.pem" | cut -d' ' -f2)
 standby_fp=$(python3 "$repo/release-manifest.py" fingerprint "$k/standby.pem" | cut -d' ' -f2)
 signing_fp=$(python3 "$repo/release-manifest.py" fingerprint "$k/signing.pem" | cut -d' ' -f2)
+zero_fp="sha384:$(printf '0%.0s' {1..96})"
+
+# signed <file> <key> <context>: <file>.sig, made with openssl alone, without the tool's checks, so
+# that a test can sign what the tool would refuse to make.
+signed() {
+  openssl pkeyutl -sign -inkey "$2" -rawin -in "$1" -pkeyopt "context-string:ucslabs-release-$3-v1" \
+    -out "$1.sig"
+}
 
 # --- trust states -----------------------------------------------------------------------------
 # trust <dir> <list version> <issued> [--revoke "<line>"]
@@ -55,8 +73,25 @@ trust() {
 }
 trust "$tmp/t-good" 1 "$(day -1)"
 trust "$tmp/t-v2" 2 "$(day -1)"
-trust "$tmp/t-revoked" 2 "$(day -1)" --revoke "1 $signing_fp $(day -1) test: key withdrawn"
+trust "$tmp/t-revoked-serial" 2 "$(day -1)" --revoke "1 $zero_fp $(day -1) test: serial withdrawn"
+trust "$tmp/t-revoked-fp" 2 "$(day -1)" --revoke "7 $signing_fp $(day -1) test: key withdrawn"
+trust "$tmp/t-45" 1 "$(day -45)"
 trust "$tmp/t-stale" 1 "$(day -46)"
+trust "$tmp/t-future" 1 "$(day 1)"
+# relist <dir> <sed script> [key]: t-good's list edited and re-signed (by the root by default).
+relist() {
+  cp -r "$tmp/t-good" "$1"
+  sed -i "$2" "$1/revocations.txt"
+  signed "$1/revocations.txt" "${3:-$k/root.pem}" revocation
+}
+relist "$tmp/t-issued-word" 's/^issued: .*/issued: today/'
+relist "$tmp/t-list-by-standby" '' "$k/standby.pem"
+cp -r "$tmp/t-good" "$tmp/t-handover"
+mkdir "$tmp/t-handover/handovers"
+# The real root fingerprint next to another key: what a tampered clone would hold.
+cp -r "$tmp/t-good" "$tmp/t-key-swap"
+py anchors --root-public "$k/other.pem" --standby-public "$k/standby.pem" --out "$tmp/t-key-swap/anchors.txt"
+sed -i "s/^root-fingerprint: .*/root-fingerprint: $root_fp/" "$tmp/t-key-swap/anchors.txt"
 
 # --- Releases of a test project, `demo` ---------------------------------------------------------
 py cert --root-key "$k/root.pem" --signing-public "$k/signing.pem" --serial 1 --generation 1 \
@@ -65,23 +100,62 @@ py cert --root-key "$k/root.pem" --signing-public "$k/signing.pem" --serial 2 --
   --not-before "$(day -400)" --not-after "$(day -10)" --out "$tmp/expired.cert"
 
 subject() { printf '{"name": "%s", "digest": {"sha384": "%s"}}' "$2" "$(sha384sum < "$1/$2" | cut -d' ' -f1)"; }
-# release <dir> <cert> <date to sign at>
+# release <dir> <cert> <date to sign at> [subjects]: subjects is "both" (default) or "package":
+# the provenance then does not cover the SBOM.
 release() {
-  local dir=$1
+  local dir=$1 subjects
   mkdir -p "$dir"
   head -c 4096 /dev/urandom > "$dir/demo-1.0.0.rpm"
   echo '{"bomFormat": "CycloneDX"}' > "$dir/sbom-demo-1.0.0.cdx.json"
-  printf '{"_type": "https://in-toto.io/Statement/v1", "predicateType": "https://slsa.dev/provenance/v1", "subject": [%s, %s]}\n' \
-    "$(subject "$dir" demo-1.0.0.rpm)" "$(subject "$dir" sbom-demo-1.0.0.cdx.json)" > "$dir/provenance-demo.intoto.json"
+  subjects=$(subject "$dir" demo-1.0.0.rpm)
+  [ "${4:-both}" = package ] || subjects="$subjects, $(subject "$dir" sbom-demo-1.0.0.cdx.json)"
+  printf '{"_type": "https://in-toto.io/Statement/v1", "predicateType": "https://slsa.dev/provenance/v1", "subject": [%s]}\n' \
+    "$subjects" > "$dir/provenance-demo.intoto.json"
   py make "$dir" --project demo
   py sign "$dir" --project demo --key "$k/signing.pem" --cert "$2" --cert-sig "$2.sig" --at-date "$3"
 }
 release "$tmp/r-good" "$tmp/good.cert" "$today"
 release "$tmp/r-expired" "$tmp/expired.cert" "$(day -20)"
+release "$tmp/r-provenance-short" "$tmp/good.cert" "$today" package
 cp -r "$tmp/r-good" "$tmp/r-tampered"
 echo tampered >> "$tmp/r-tampered/demo-1.0.0.rpm"
 cp -r "$tmp/r-good" "$tmp/r-stray"
 echo extra > "$tmp/r-stray/extra.rpm"
+# A manifest without the SBOM, signed with openssl alone (`make` and `sign` refuse it).
+cp -r "$tmp/r-good" "$tmp/r-no-sbom"
+rm "$tmp/r-no-sbom/sbom-demo-1.0.0.cdx.json"
+(cd "$tmp/r-no-sbom" && sha384sum demo-1.0.0.rpm provenance-demo.intoto.json > SHA384SUMS-demo)
+signed "$tmp/r-no-sbom/SHA384SUMS-demo" "$k/signing.pem" manifest
+# The manifest signed by an ML-DSA-87 key the certificate does not name.
+cp -r "$tmp/r-good" "$tmp/r-other-signer"
+signed "$tmp/r-other-signer/SHA384SUMS-demo" "$k/signing2.pem" manifest
+# recert <name> <sed script> [root key]: r-good with its certificate edited and re-signed.
+recert() {
+  local dir="$tmp/r-$1"
+  cp -r "$tmp/r-good" "$dir"
+  sed -i "$2" "$dir/SHA384SUMS-demo.cert"
+  signed "$dir/SHA384SUMS-demo.cert" "${3:-$k/root.pem}" cert
+}
+recert cert-by-standby '' "$k/standby.pem"
+recert cert-gen2 's/^root-generation: .*/root-generation: 2/'
+recert cert-alg-line 's/^algorithm: .*/algorithm: ML-DSA-65/'
+recert cert-fp-line "s/^fingerprint: .*/fingerprint: $zero_fp/"
+recert cert-tomorrow "s/^not-before: .*/not-before: $(day 1)/"
+recert cert-14-months "s/^not-after: .*/not-after: $(date -u -d "$(day -30) +14 months" +%F)/"
+recert cert-no-not-before '/^not-before: /d'
+recert cert-no-not-after '/^not-after: /d'
+# An ML-DSA-65 key whose certificate says ML-DSA-87, and a manifest that key signed.
+openssl pkey -in "$k/mldsa65.pem" -pubout -outform DER -out "$k/mldsa65.der"
+recert cert-key-65 "s|^public-key: .*|public-key: $(base64 -w0 "$k/mldsa65.der")|; s/^fingerprint: .*/fingerprint: sha384:$(sha384sum < "$k/mldsa65.der" | cut -d' ' -f1)/"
+signed "$tmp/r-cert-key-65/SHA384SUMS-demo" "$k/mldsa65.pem" manifest
+# Signed with an encrypted copy of the signing key, its passphrase in the environment.
+cp -r "$tmp/r-good" "$tmp/r-encrypted"
+rm "$tmp/r-encrypted"/SHA384SUMS-demo.*
+sign_encrypted() {
+  python3 "$repo/release-manifest.py" sign "$tmp/r-encrypted" --project demo \
+    --key "$k/signing-encrypted.pem" --cert "$tmp/good.cert" --cert-sig "$tmp/good.cert.sig" \
+    --passin-env KEYPASS < /dev/null
+}
 
 # verify <release> <trust> [more arguments]
 verify() {
@@ -90,33 +164,103 @@ verify() {
 }
 # steps <release> <trust> [root fingerprint]: the README's openssl block
 steps() { rel=$1 trust=$2 root_fp=${3:-$root_fp} p=demo bash -c "$steps_block"; }
+# both <case> <release> <trust> <verifier text> <openssl text>: both must refuse, each for its reason.
+both() {
+  expect 1 "verifier: $1" "$4" verify "$2" "$3"
+  expect 1 "openssl:  $1" "$5" steps "$2" "$3"
+}
+# limit <case> <release> <trust> <verifier text>: a stated limit of the openssl steps; only the
+# verifier refuses.
+limit() {
+  expect 1 "verifier: $1" "$4" verify "$2" "$3"
+  expect 0 "openssl:  $1 (a stated limit)" "" steps "$2" "$3"
+}
 
 # --- cases ------------------------------------------------------------------------------------
-expect 0 "verifier: good Release" verify "$tmp/r-good" "$tmp/t-good"
-expect 0 "openssl:  good Release" steps "$tmp/r-good" "$tmp/t-good"
-expect 1 "verifier: revoked key" verify "$tmp/r-good" "$tmp/t-revoked"
-expect 1 "openssl:  revoked key" steps "$tmp/r-good" "$tmp/t-revoked"
-expect 1 "verifier: expired certificate" verify "$tmp/r-expired" "$tmp/t-good"
-expect 1 "openssl:  expired certificate" steps "$tmp/r-expired" "$tmp/t-good"
-expect 1 "verifier: tampered package" verify "$tmp/r-tampered" "$tmp/t-good"
-expect 1 "openssl:  tampered package" steps "$tmp/r-tampered" "$tmp/t-good"
-expect 1 "verifier: Revocation list 46 days old" verify "$tmp/r-good" "$tmp/t-stale"
-expect 1 "openssl:  Revocation list 46 days old" steps "$tmp/r-good" "$tmp/t-stale"
-expect 1 "verifier: pinned root fingerprint differs" \
+expect 0 "verifier: good Release" "verified" verify "$tmp/r-good" "$tmp/t-good"
+expect 0 "openssl:  good Release" "all checks passed" steps "$tmp/r-good" "$tmp/t-good"
+expect 0 "verifier: Revocation list 45 days old" "verified" verify "$tmp/r-good" "$tmp/t-45"
+expect 0 "openssl:  Revocation list 45 days old" "all checks passed" steps "$tmp/r-good" "$tmp/t-45"
+
+# Step 1, the root key.
+expect 1 "verifier: pinned root fingerprint differs" "pinned fingerprints differ" \
   python3 "$repo/release-manifest.py" verify "$tmp/r-good" --project demo --trust-state "$tmp/t-good" \
   --root-fingerprint "$standby_fp" --standby-fingerprint "$standby_fp" --at-date "$today"
-expect 1 "openssl:  pinned root fingerprint differs" steps "$tmp/r-good" "$tmp/t-good" "$standby_fp"
+expect 1 "openssl:  pinned root fingerprint differs" "step 1: anchors.txt's root fingerprint is not" \
+  steps "$tmp/r-good" "$tmp/t-good" "$standby_fp"
+expect 1 "verifier: pinned standby fingerprint differs" "pinned fingerprints differ" \
+  verify "$tmp/r-good" "$tmp/t-good" --standby-fingerprint "$signing_fp"
+both "anchors.txt root key is not its fingerprint's" "$tmp/r-good" "$tmp/t-key-swap" \
+  "root-public-key does not match its root-fingerprint" "step 1: anchors.txt's root key does not match"
+expect 1 "openssl:  a handovers folder" "step 1: a root handover exists" steps "$tmp/r-good" "$tmp/t-handover"
+
+# Step 2, the certificate.
+both "certificate not signed by the root" "$tmp/r-cert-by-standby" "$tmp/t-good" \
+  "the certificate is not signed by the generation 1 root" "step 2: the certificate is not signed"
+both "certificate algorithm line not ML-DSA-87" "$tmp/r-cert-alg-line" "$tmp/t-good" \
+  "the certificate is for ML-DSA-65" "step 2: the certificate is not for ML-DSA-87"
+both "certified key is ML-DSA-65" "$tmp/r-cert-key-65" "$tmp/t-good" \
+  "is not ML-DSA-87 or SLH-DSA-SHA2-256s" "step 2: the certified key is not ML-DSA-87"
+both "certificate fingerprint line is not its key's" "$tmp/r-cert-fp-line" "$tmp/t-good" \
+  "public-key does not match its fingerprint" "step 2: the certificate's key does not match"
+both "expired certificate" "$tmp/r-expired" "$tmp/t-good" "is outside the certificate" "step 2: today is outside"
+both "certificate starts tomorrow" "$tmp/r-cert-tomorrow" "$tmp/t-good" "is outside the certificate" \
+  "step 2: today is outside"
+both "certificate without not-before" "$tmp/r-cert-no-not-before" "$tmp/t-good" "expected 'not-before'" \
+  "step 2: the certificate's not-before is not YYYY-MM-DD"
+both "certificate without not-after" "$tmp/r-cert-no-not-after" "$tmp/t-good" "missing 'not-after'" \
+  "step 2: the certificate's not-after is not YYYY-MM-DD"
+limit "certificate for root generation 2" "$tmp/r-cert-gen2" "$tmp/t-good" "names root generation 2"
+limit "certificate of 14 months" "$tmp/r-cert-14-months" "$tmp/t-good" "not 0 to 13 months apart"
+
+# Step 3, the Revocation list.
+both "Revocation list not signed by the root" "$tmp/r-good" "$tmp/t-list-by-standby" \
+  "the Revocation list is not signed" "step 3: the Revocation list is not signed"
+both "Revocation list 46 days old" "$tmp/r-good" "$tmp/t-stale" "46 days old" "step 3: the Revocation list is 46 days old"
+both "Revocation list issued tomorrow" "$tmp/r-good" "$tmp/t-future" "issued in the future" \
+  "step 3: the Revocation list is -1 days old"
+both "Revocation list issued 'today'" "$tmp/r-good" "$tmp/t-issued-word" "'today' is not a YYYY-MM-DD date" \
+  "step 3: the Revocation list's issued date is not YYYY-MM-DD"
+both "serial revoked" "$tmp/r-good" "$tmp/t-revoked-serial" "is on the Revocation list" "step 3: the certificate's key is on"
+both "fingerprint revoked under another serial" "$tmp/r-good" "$tmp/t-revoked-fp" "is on the Revocation list" \
+  "step 3: the certificate's key is on"
+
+# Step 4, the manifest and the files.
+both "manifest signed by another key" "$tmp/r-other-signer" "$tmp/t-good" \
+  "the manifest signature does not verify" "step 4: the manifest is not signed"
+both "tampered package" "$tmp/r-tampered" "$tmp/t-good" "does not match the manifest" "step 4: a listed file"
 # The limits the README states: the openssl steps pass these; only the verifier refuses them.
-expect 1 "verifier: unlisted file in the folder" verify "$tmp/r-stray" "$tmp/t-good"
-expect 0 "openssl:  unlisted file in the folder (a stated limit)" steps "$tmp/r-stray" "$tmp/t-good"
-expect 0 "verifier: --state records list version 2" verify "$tmp/r-good" "$tmp/t-v2" --state "$tmp/state.json"
-expect 1 "verifier: --state refuses list rolled back to version 1" \
+limit "unlisted file in the folder" "$tmp/r-stray" "$tmp/t-good" "extra.rpm is in no set that verifies"
+limit "manifest without an SBOM" "$tmp/r-no-sbom" "$tmp/t-good" "the manifest does not list an SBOM"
+limit "provenance does not cover the SBOM" "$tmp/r-provenance-short" "$tmp/t-good" \
+  "sbom-demo-1.0.0.cdx.json is in the manifest but provenance-demo.intoto.json does not cover it"
+
+# --state.
+expect 0 "verifier: --state records list version 2" "verified" \
+  verify "$tmp/r-good" "$tmp/t-v2" --state "$tmp/state.json"
+expect 1 "verifier: --state refuses list rolled back to version 1" "older than version 2 already seen" \
   verify "$tmp/r-good" "$tmp/t-good" --state "$tmp/state.json"
-expect 0 "openssl:  list rolled back to version 1 (a stated limit)" steps "$tmp/r-good" "$tmp/t-good"
+expect 0 "openssl:  list rolled back to version 1 (a stated limit)" "" steps "$tmp/r-good" "$tmp/t-good"
+# Without fcntl (Windows), --state is refused as a usage error, not a crash.
+expect 2 "verifier: --state without fcntl" "--state needs Linux or macOS" \
+  python3 -c 'import runpy, sys; sys.modules["fcntl"] = None; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
+  "$repo/release-manifest.py" verify "$tmp/r-good" --project demo --trust-state "$tmp/t-v2" \
+  --root-fingerprint "$root_fp" --standby-fingerprint "$standby_fp" --state "$tmp/state-nofcntl.json"
+
+# sign --passin-env with an encrypted key.
+expect 2 "sign: --passin-env names an unset variable" "does not name a set environment variable" \
+  env -u KEYPASS bash -c "$(declare -f sign_encrypted); repo=$repo tmp=$tmp k=$k sign_encrypted"
+expect 2 "sign: --passin-env with the wrong passphrase" "or the passphrase is wrong" \
+  env KEYPASS=wrong bash -c "$(declare -f sign_encrypted); repo=$repo tmp=$tmp k=$k sign_encrypted"
+expect 0 "sign: encrypted key with --passin-env" "signed SHA384SUMS-demo" \
+  env KEYPASS=test-only bash -c "$(declare -f sign_encrypted); repo=$repo tmp=$tmp k=$k sign_encrypted"
+expect 0 "verifier: Release signed with the encrypted key" "verified" verify "$tmp/r-encrypted" "$tmp/t-good"
+
 # Usage errors.
-expect 2 "verifier: no --trust-state" python3 "$repo/release-manifest.py" verify "$tmp/r-good" \
+expect 2 "verifier: no --trust-state" "--trust-state" python3 "$repo/release-manifest.py" verify "$tmp/r-good" \
   --project demo --root-fingerprint "$root_fp" --standby-fingerprint "$standby_fp"
-expect 2 "verifier: malformed fingerprint" verify "$tmp/r-good" "$tmp/t-good" --root-fingerprint sha384:00
+expect 2 "verifier: malformed fingerprint" "--root-fingerprint must be" \
+  verify "$tmp/r-good" "$tmp/t-good" --root-fingerprint sha384:00
 
 if [ "$fails" -ne 0 ]; then
   echo "$fails case(s) failed"
