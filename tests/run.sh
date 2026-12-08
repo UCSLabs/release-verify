@@ -298,6 +298,12 @@ expect 1 "verifier: generation 2's list drops a generation-1 revocation" "revoke
   verify "$tmp/r-gen2" "$tmp/t-gen2-dropped"
 expect 1 "verifier: generation 1's last list is not the one the handover pins" "is not the list handover 2 names" \
   verify "$tmp/r-gen2" "$tmp/t-gen2-swapped"
+for role in root standby; do
+  if [ "$role" = root ]; then new=("$k/standby.pem" "$k/standby2.pem"); else new=("$k/root2.pem" "$k/standby.pem"); fi
+  expect 2 "handover: the spent standby as the new $role" "--standby-key is spent by this handover" \
+    python3 "$repo/release-manifest.py" handover --standby-key "$k/standby.pem" --generation 2 --date "$today" \
+    --root-public "${new[0]}" --standby-public "${new[1]}" --previous-list "$tmp/t-gen2/revocations-1.txt" --out "$tmp/spent.txt"
+done
 expect 2 "revocations: generation 2 without --previous" "--previous (the last Revocation list before this one) is required" \
   python3 "$repo/release-manifest.py" revocations --root-key "$k/root2.pem" --version 2 --generation 2 \
   --issued "$today" --out "$tmp/no-previous.txt"

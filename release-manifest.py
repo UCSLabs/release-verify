@@ -56,6 +56,8 @@ tools. An encrypted key makes OpenSSL ask for its passphrase on the
 terminal, except in `sign` with --passin-env NAME: OpenSSL then reads it from the environment
 variable NAME (`-passin env:NAME`), so the release job never writes the decrypted key or the
 passphrase to disk.
+`handover` refuses only the standby it spends as a new key; a key from an older generation is
+refused by `verify`, which has the trust state.
 
 `verify` refuses, with exit 1 and one `::error` line for each reason: pinned fingerprints that
 differ from anchors.txt, or a key that does not match its fingerprint; a broken handover chain, a
@@ -1111,6 +1113,8 @@ def cmd_handover(args: argparse.Namespace) -> int:
     sb_b64, sb_fp = public_key(args.standby_public, ROOT_ALG)
     if root_fp == sb_fp:
         raise UsageError("--root-public and --standby-public are the same key")
+    if fingerprint(public_der(args.standby_key)) in (root_fp, sb_fp):  # verify refuses a reused key
+        raise UsageError("--standby-key is spent by this handover: it cannot be the new root or standby")
     text = ("format: ucslabs-release-root-handover-v1\n"
             f"generation: {generation}\ndate: {checked_date(args.date, '--date')}\n"
             f"root-public-key: {root_b64}\nroot-fingerprint: {root_fp}\n"
