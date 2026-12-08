@@ -332,11 +332,11 @@ expect 2 "verifier: --state without fcntl" "--state needs Linux or macOS" \
 
 # sign --passin-env with an encrypted key.
 expect 2 "sign: --passin-env names an unset variable" "does not name a set environment variable" \
-  env -u KEYPASS bash -c "$(declare -f sign_encrypted); repo=$repo tmp=$tmp k=$k sign_encrypted"
+  env -u KEYPASS "repo=$repo" "tmp=$tmp" "k=$k" bash -c "$(declare -f sign_encrypted); sign_encrypted"
 expect 2 "sign: --passin-env with the wrong passphrase" "or the passphrase is wrong" \
-  env KEYPASS=wrong bash -c "$(declare -f sign_encrypted); repo=$repo tmp=$tmp k=$k sign_encrypted"
+  env KEYPASS=wrong "repo=$repo" "tmp=$tmp" "k=$k" bash -c "$(declare -f sign_encrypted); sign_encrypted"
 expect 0 "sign: encrypted key with --passin-env" "signed SHA384SUMS-demo" \
-  env KEYPASS=test-only bash -c "$(declare -f sign_encrypted); repo=$repo tmp=$tmp k=$k sign_encrypted"
+  env KEYPASS=test-only "repo=$repo" "tmp=$tmp" "k=$k" bash -c "$(declare -f sign_encrypted); sign_encrypted"
 expect 0 "verifier: Release signed with the encrypted key" "verified" verify "$tmp/r-encrypted" "$tmp/t-good"
 
 # Usage errors.
@@ -344,6 +344,92 @@ expect 2 "verifier: no --trust-state" "--trust-state" python3 "$repo/release-man
   --project demo --root-fingerprint "$root_fp" --standby-fingerprint "$standby_fp"
 expect 2 "verifier: malformed fingerprint" "--root-fingerprint must be" \
   verify "$tmp/r-good" "$tmp/t-good" --root-fingerprint sha384:00
+
+# --- the checks the cases above leave out ------------------------------------------------------
+# provset <name> <provenance JSON or "none">: r-good with another provenance (or none), its manifest
+# listing what is there and signed with openssl alone, as `make` and `sign` would not.
+provset() {
+  local dir="$tmp/r-$1"
+  cp -r "$tmp/r-good" "$dir"
+  rm "$dir/provenance-demo.intoto.json"
+  [ "$2" = none ] || printf '%s\n' "$2" > "$dir/provenance-demo.intoto.json"
+  (cd "$dir" && sha384sum demo-1.0.0.rpm provenance-demo.intoto.json sbom-demo-1.0.0.cdx.json 2> /dev/null \
+    > SHA384SUMS-demo || true)
+  signed "$dir/SHA384SUMS-demo" "$k/signing.pem" manifest
+}
+rpm_d=$(sha384sum < "$tmp/r-good/demo-1.0.0.rpm" | cut -d' ' -f1)
+sbom_d=$(sha384sum < "$tmp/r-good/sbom-demo-1.0.0.cdx.json" | cut -d' ' -f1)
+st='"_type": "https://in-toto.io/Statement/v1"'
+pred='"predicateType": "https://slsa.dev/provenance/v1"'
+subj() { printf '{"name": "%s", "digest": {"sha384": "%s"}}' "$1" "$2"; }
+provset no-provenance none
+provset prov-wrong-predicate "{$st, \"predicateType\": \"https://example.com/other\", \"subject\": [$(subj demo-1.0.0.rpm "$rpm_d"), $(subj sbom-demo-1.0.0.cdx.json "$sbom_d")]}"
+provset prov-wrong-digest "{$st, $pred, \"subject\": [$(subj demo-1.0.0.rpm "${zero_fp#sha384:}"), $(subj sbom-demo-1.0.0.cdx.json "$sbom_d")]}"
+provset prov-no-subjects "{$st, $pred, \"subject\": []}"
+provset prov-unlisted-subject "{$st, $pred, \"subject\": [$(subj demo-1.0.0.rpm "$rpm_d"), $(subj sbom-demo-1.0.0.cdx.json "$sbom_d"), $(subj other.rpm "$rpm_d")]}"
+limit "manifest without a provenance" "$tmp/r-no-provenance" "$tmp/t-good" "the manifest does not list provenance-demo.intoto.json"
+limit "provenance of another predicate type" "$tmp/r-prov-wrong-predicate" "$tmp/t-good" "the predicate is not SLSA provenance v1"
+limit "provenance with a wrong digest" "$tmp/r-prov-wrong-digest" "$tmp/t-good" "the digest of demo-1.0.0.rpm differs from the manifest"
+limit "provenance without subjects" "$tmp/r-prov-no-subjects" "$tmp/t-good" "provenance-demo.intoto.json has no subjects"
+limit "provenance subject not in the manifest" "$tmp/r-prov-unlisted-subject" "$tmp/t-good" "subject other.rpm is not in the manifest"
+
+# A certificate of exactly 13 months is accepted; a date only `date -d` refuses is refused by both.
+recert cert-13-months "s/^not-after: .*/not-after: $(date -u -d "$(day -30) +13 months" +%F)/"
+expect 0 "verifier: certificate of 13 months" "verified" verify "$tmp/r-cert-13-months" "$tmp/t-good"
+recert cert-feb-31 's/^not-after: .*/not-after: 2099-02-31/'
+both "certificate not-after 2099-02-31" "$tmp/r-cert-feb-31" "$tmp/t-good" "not-after '2099-02-31' is not a date" \
+  "step 2: the certificate's not-after is not YYYY-MM-DD"
+
+# --all: a good folder verifies, a tampered package is refused.
+all() { python3 "$repo/release-manifest.py" verify "$1" --all --trust-state "$2" --root-fingerprint "$root_fp" \
+  --standby-fingerprint "$standby_fp" --at-date "$today" "${@:3}"; }
+expect 0 "verifier: --all, good Release" "verified" all "$tmp/r-good" "$tmp/t-good"
+expect 1 "verifier: --all, tampered package" "does not match the manifest" all "$tmp/r-tampered" "$tmp/t-good"
+
+# --only: a partial check says what it did not check, and needs a package.
+expect 0 "verifier: --only a package" "listed files not checked" verify "$tmp/r-good" "$tmp/t-good" \
+  --only demo-1.0.0.rpm
+expect 1 "verifier: --only the SBOM and the provenance" "--only names no package" verify "$tmp/r-good" \
+  "$tmp/t-good" --only sbom-demo-1.0.0.cdx.json provenance-demo.intoto.json
+expect 2 "verifier: --only with --all" "--only goes with --project" all "$tmp/r-good" "$tmp/t-good" --only x
+
+# Handover chain: a handover signed by the wrong key, and one stripped from the trust state.
+cp -r "$tmp/t-gen2" "$tmp/t-gen2-wrong-signer"
+signed "$tmp/t-gen2-wrong-signer/handovers/2.txt" "$k/other.pem" root-handover
+expect 1 "verifier: handover signed by another key" "handover 2 is not signed by generation 1's Standby root key" verify "$tmp/r-gen2" "$tmp/t-gen2-wrong-signer"
+cp -r "$tmp/t-gen2" "$tmp/t-gen2-stripped"
+rm -r "$tmp/t-gen2-stripped/handovers"
+expect 1 "verifier: handover stripped from generation 2's trust state" "the Revocation list is not signed by the generation 1 root" verify "$tmp/r-gen2" "$tmp/t-gen2-stripped"
+
+# --state keeps what generation 1 revoked, even when a later list drops it.
+expect 0 "verifier: --state records a generation-1 revocation" "verified" \
+  verify_now "$tmp/r-gen2" "$tmp/t-gen2" --state "$tmp/state-gen2.json"
+expect 1 "verifier: --state refuses a list that drops a recorded revocation" "drops revoked keys seen before" \
+  verify_now "$tmp/r-gen2" "$tmp/t-gen2-dropped" --state "$tmp/state-gen2.json"
+trust "$tmp/t-other-revoked" 2 "$(day -1)" --revoke "9 $zero_fp $(day -1) test: another key withdrawn"
+trust "$tmp/t-v3" 3 "$(day -1)"
+expect 0 "verifier: --state records a generation 1 revocation of another key" "verified" \
+  verify_now "$tmp/r-good" "$tmp/t-other-revoked" --state "$tmp/state-gen1.json"
+expect 1 "verifier: --state refuses a newer list that drops it" "drops revoked keys seen before" \
+  verify_now "$tmp/r-good" "$tmp/t-v3" --state "$tmp/state-gen1.json"
+
+# main's handlers: an OSError is exit 1, a bug is exit 3 and never a verdict, and a lock that cannot
+# be taken is exit 2.
+vargs=(verify "$tmp/r-good" --project demo --trust-state "$tmp/t-good" --root-fingerprint "$root_fp"
+  --standby-fingerprint "$standby_fp" --at-date "$today")
+expect 1 "verifier: an OSError is exit 1" "io error (test)" \
+  patched 'import hashlib; hashlib.sha384 = lambda *a, **b: (_ for _ in ()).throw(OSError(5, "io error (test)"))' "${vargs[@]}"
+internal=0
+patched 'import hashlib; hashlib.sha384 = lambda *a, **b: 1 / 0' "${vargs[@]}" > "$tmp/out" 2>&1 || internal=$?
+if [ "$internal" = 3 ] && grep -qF "internal error, not a verdict" "$tmp/out"; then
+  echo "ok   verifier: a bug is exit 3"
+else
+  echo "FAIL verifier: a bug is exit 3: exit $internal"; fails=$((fails + 1))
+fi
+expect 2 "verifier: --state whose lock cannot be taken" "cannot be locked: no locks (test)" \
+  patched 'import fcntl; fcntl.flock = lambda *a: (_ for _ in ()).throw(OSError(37, "no locks (test)"))' \
+  verify "$tmp/r-good" --project demo --trust-state "$tmp/t-v2" --root-fingerprint "$root_fp" \
+  --standby-fingerprint "$standby_fp" --state "$tmp/state-nolock.json"
 
 if [ "$fails" -ne 0 ]; then
   echo "$fails case(s) failed"

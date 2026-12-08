@@ -54,7 +54,7 @@ Download the Release's files into an empty folder, clone this repository, then:
 
 > The verifier is only as trustworthy as the copy you run: a modified `release-manifest.py` can
 > print `verified` for anything. Run it from a clean clone at a reviewed commit, or use the
-> `openssl` steps below as the independent check.
+> `openssl` steps below as the independent check, taken from the same reviewed source.
 
 
 ```sh
@@ -62,7 +62,7 @@ python3 release-manifest.py verify <release folder> --project <project> \
   --trust-state release-trust \
   --root-fingerprint sha384:<root fingerprint> \
   --standby-fingerprint sha384:<standby fingerprint> \
-  --state ~/.local/state/release-verify.json
+  --state ~/.local/state/release-verify.json   # mkdir -p ~/.local/state first
 ```
 
 - `--project <p>` checks one project's set; `--all` checks every set in the folder (an aggregate
@@ -95,13 +95,15 @@ is not withdrawn, not that they are the newest: choosing the version is your ins
 
 The other subcommands (`make`, `sign`, `resign`, `cert`, `revocations`, `handover`, `anchors`,
 `fingerprint`) are the release pipeline's and the offline key ceremony's tools; the tests use them
-with throwaway keys. The file's header describes them all. From generation 2, `revocations` needs
+with throwaway keys, except `resign`, which they do not run. The file's header describes them all. From generation 2, `revocations` needs
 `--previous` (the last list before the new one) and refuses a list that drops what it revokes;
 `handover` needs `--previous-list` (the old generation's last list), whose SHA-384 it writes as
 `previous-list:`.
 
 `release-manifest.py` is a copy of the release pipeline's own, with internal references taken
-out and nothing else changed; the pipeline checks that the two stay the same.
+out and nothing else changed. The pipeline's check compares only `release-manifest.py` (not this
+README or the tests), and only at the commit it pins: a later commit here is not seen until the
+pin moves.
 
 ## Verify by hand with `openssl`
 
@@ -123,7 +125,8 @@ They do **not** check, and only the verifier does:
   `handovers/` exists. After a handover the second channel still holds only generation 1's
   fingerprints, so use the verifier.
 - **Rollback.** They keep no state, so an older but still-fresh Revocation list (up to 45 days)
-  passes.
+  passes, and so does an older trust state, including one whose `handovers/` folder was removed.
+  Only `--state` sees either.
 - **Unlisted files.** A file in the folder that the manifest does not list is not noticed: check
   only files the manifest lists, and install nothing else.
 - **The SBOM and provenance.** They do not check that the manifest lists them, or that the
@@ -131,12 +134,14 @@ They do **not** check, and only the verifier does:
 - **Strict formats.** They read fields with `sed` and do not refuse unknown or out-of-order
   fields, a certificate longer than 13 months, the root generation a certificate or list names,
   or a malformed `revoked:` line.
+- **Which project the set belongs to.** A set renamed for another project passes: use the
+  verifier with `--project`.
 - **The standby key**, the 35-day warning, and the algorithm of the root key in `anchors.txt`
   (the pinned fingerprint fixes the root key itself).
 
 Set `rel` (the Release folder), `p` (the project), `trust` (the trust state folder), both folders
-as absolute paths, and `root_fp` (`sha384:<hex>`, from outside GitHub). Then start `bash` and
-paste the block. The first failed check prints `refused: <step>: <reason>` and ends that shell.
+as absolute paths, and `root_fp` (`sha384:<hex>`, from outside GitHub), in the `bash` you will paste
+the block into (start it first, or `export` them before it). Then paste the block. The first failed check prints `refused: <step>: <reason>` and ends that shell.
 The Release passes only if the last line printed is `all checks passed`: anything else, a
 message or none, means refused. CI runs this exact block against test Releases, each refusal
 case checked for its step's message.
@@ -205,3 +210,10 @@ echo "all checks passed"
 exit code and the result of the block above. CI runs it on every pull request and push to `main`,
 in a container pinned by digest whose OpenSSL 3.5 command line `tests/install-openssl.sh`
 installs.
+
+The cases cover each check of the verifier's main path (signatures, certificate, Revocation list,
+provenance, `--only`, `--all`, `--state`, one root handover) with a case that fails when the
+check is removed. They do not cover every refusal of the handover chain (a fork, a gap, key
+reuse, a wrong generation), a collision between two sets in `--all`, a stray file excused
+because another set verifies, `resign`, or the `make` and `sign` refusals of inputs they validate.
+A check not named here has no case of its own.
