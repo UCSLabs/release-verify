@@ -8,10 +8,10 @@ A project's set in a Release directory (flat, project-named):
 
     SHA384SUMS-<project>            `<sha384>  <name>` per file, sorted; lists the packages, at least
                                     one sbom-<project>-*.cdx.json and provenance-<project>.intoto.json
-    SHA384SUMS-<project>.sig        ML-DSA-87 over the manifest, context keystone-release-manifest-v1
+    SHA384SUMS-<project>.sig        ML-DSA-87 over the manifest, context ucslabs-release-manifest-v1
     SHA384SUMS-<project>.cert       certificate of the Release signing key (below)
     SHA384SUMS-<project>.cert.sig   SLH-DSA-SHA2-256s by the Release root key, context
-                                    keystone-release-cert-v1
+                                    ucslabs-release-cert-v1
 
 Every name starting `SHA384SUMS-` is reserved and never listed in a manifest.
 
@@ -20,9 +20,9 @@ The trust state is a directory given apart from the Release (published in
 
     anchors.txt                 generation-1 Release root key and Standby root key
     handovers/<n>.txt, .sig     generation n (2, 3, ...), signed by generation n-1's standby,
-                                context keystone-release-root-handover-v1
+                                context ucslabs-release-root-handover-v1
     revocations.txt, .sig       the Revocation list, signed by the newest root, context
-                                keystone-release-revocation-v1
+                                ucslabs-release-revocation-v1
 
 Every text file is UTF-8, LF, one `key: value` per line in a fixed order (the *_FIELDS lists
 below); an unknown, missing, repeated or out-of-order field refuses. A public key is `<base64 of
@@ -103,10 +103,10 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 RESERVED_PREFIX = "SHA384SUMS-"
-CTX_MANIFEST = "keystone-release-manifest-v1"
-CTX_CERT = "keystone-release-cert-v1"
-CTX_REVOCATION = "keystone-release-revocation-v1"
-CTX_HANDOVER = "keystone-release-root-handover-v1"
+CTX_MANIFEST = "ucslabs-release-manifest-v1"
+CTX_CERT = "ucslabs-release-cert-v1"
+CTX_REVOCATION = "ucslabs-release-revocation-v1"
+CTX_HANDOVER = "ucslabs-release-root-handover-v1"
 
 SIGNING_ALG = "ML-DSA-87"
 ROOT_ALG = "SLH-DSA-SHA2-256s"
@@ -511,7 +511,7 @@ def load_state(path: Path | None) -> dict:
 def load_trust(trust_dir: Path, root_fp: str, standby_fp: str, state: dict, now: date) -> Trust:
     trust = Trust()
     anchors, _ = parse_kv(read_small(trust_dir / "anchors.txt", MAX_TEXT, "anchors"), ANCHOR_FIELDS,
-                          "anchors.txt", "keystone-release-anchors-v1")
+                          "anchors.txt", "ucslabs-release-anchors-v1")
     for key in ("root-fingerprint", "standby-fingerprint"):
         if not FINGERPRINT_RE.match(anchors[key]):
             raise Refusal(f"anchors.txt {key} is not sha384:<96 hex>")
@@ -547,7 +547,7 @@ def load_trust(trust_dir: Path, root_fp: str, standby_fp: str, state: dict, now:
             raise Refusal(f"fork: handover {g} is sha384:{digest}, but the state file recorded "
                           f"sha384:{seen} for generation {g}. A Standby root key has leaked: stop, and "
                           "re-pin from the second channel")
-        values, _ = parse_kv(data, HANDOVER_FIELDS, what, "keystone-release-root-handover-v1")
+        values, _ = parse_kv(data, HANDOVER_FIELDS, what, "ucslabs-release-root-handover-v1")
         if int_field(values, "generation", what) != g:
             raise Refusal(f"{what} names generation {values['generation']}")
         if parse_date(values["date"], f"{what} date") > now:
@@ -570,7 +570,7 @@ def load_trust(trust_dir: Path, root_fp: str, standby_fp: str, state: dict, now:
     if not verify_sig(root, data, sig, CTX_REVOCATION):
         raise Refusal(f"the Revocation list is not signed by the generation {trust.generation} root")
     values, revoked = parse_kv(data, REVOCATION_FIELDS, "the Revocation list",
-                               "keystone-release-revocation-v1", repeated="revoked")
+                               "ucslabs-release-revocation-v1", repeated="revoked")
     if int_field(values, "root-generation", "the Revocation list") != trust.generation:
         raise Refusal(f"the Revocation list names root generation {values['root-generation']}, "
                       f"not the newest, {trust.generation}")
@@ -621,7 +621,7 @@ def check_cert(cert: bytes, cert_sig: bytes, trust: Trust, now: date, what: str)
     """The signing key (DER) a certificate vouches for, and its serial. Refuses a bad one."""
     if not verify_sig(trust.root, cert, cert_sig, CTX_CERT):
         raise Refusal(f"{what}: the certificate is not signed by the generation {trust.generation} root")
-    values, _ = parse_kv(cert, CERT_FIELDS, f"{what} certificate", "keystone-release-cert-v1")
+    values, _ = parse_kv(cert, CERT_FIELDS, f"{what} certificate", "ucslabs-release-cert-v1")
     serial = int_field(values, "serial", what)
     if int_field(values, "root-generation", what) != trust.generation:
         raise Refusal(f"{what}: the certificate names root generation {values['root-generation']}, "
@@ -846,7 +846,7 @@ def cmd_sign(args: argparse.Namespace) -> int:
     m, m_sig, cert_name, cert_sig_name = set_names(project)
     cert = read_small(Path(args.cert), MAX_TEXT, "certificate")
     cert_sig = read_small(Path(args.cert_sig), MAX_SIG, "certificate signature")
-    values, _ = parse_kv(cert, CERT_FIELDS, "the certificate", "keystone-release-cert-v1")
+    values, _ = parse_kv(cert, CERT_FIELDS, "the certificate", "ucslabs-release-cert-v1")
     cert_key = key_from_fields(values, "public-key", "fingerprint", SIGNING_ALG, "the certificate")
     if values["algorithm"] != SIGNING_ALG:
         raise Refusal(f"the certificate is for {values['algorithm']}, not {SIGNING_ALG}")
@@ -919,7 +919,7 @@ def cmd_cert(args: argparse.Namespace) -> int:
     if end < start or end > add_months(start, CERT_MAX_MONTHS):
         raise UsageError(f"--not-after must be 0 to {CERT_MAX_MONTHS} months after --not-before")
     b64, fp = public_key(args.signing_public, SIGNING_ALG)
-    text = ("format: keystone-release-cert-v1\n"
+    text = ("format: ucslabs-release-cert-v1\n"
             f"serial: {checked_int(args.serial, '--serial')}\n"
             f"root-generation: {checked_int(args.generation, '--generation')}\n"
             f"algorithm: {SIGNING_ALG}\nfingerprint: {fp}\npublic-key: {b64}\n"
@@ -929,7 +929,7 @@ def cmd_cert(args: argparse.Namespace) -> int:
 
 
 def cmd_revocations(args: argparse.Namespace) -> int:
-    text = ("format: keystone-release-revocation-v1\n"
+    text = ("format: ucslabs-release-revocation-v1\n"
             f"version: {checked_int(args.version, '--version')}\n"
             f"root-generation: {checked_int(args.generation, '--generation')}\n"
             f"issued: {checked_date(args.issued, '--issued')}\n")
@@ -951,7 +951,7 @@ def cmd_handover(args: argparse.Namespace) -> int:
         raise UsageError("--generation must be 2 or more (generation 1 is anchors.txt)")
     root_b64, root_fp = public_key(args.root_public, ROOT_ALG)
     sb_b64, sb_fp = public_key(args.standby_public, ROOT_ALG)
-    text = ("format: keystone-release-root-handover-v1\n"
+    text = ("format: ucslabs-release-root-handover-v1\n"
             f"generation: {generation}\ndate: {checked_date(args.date, '--date')}\n"
             f"root-public-key: {root_b64}\nroot-fingerprint: {root_fp}\n"
             f"standby-public-key: {sb_b64}\nstandby-fingerprint: {sb_fp}\n")
@@ -962,7 +962,7 @@ def cmd_handover(args: argparse.Namespace) -> int:
 def cmd_anchors(args: argparse.Namespace) -> int:
     root_b64, root_fp = public_key(args.root_public, ROOT_ALG)
     sb_b64, sb_fp = public_key(args.standby_public, ROOT_ALG)
-    Path(args.out).write_text("format: keystone-release-anchors-v1\n"
+    Path(args.out).write_text("format: ucslabs-release-anchors-v1\n"
                               f"root-public-key: {root_b64}\nroot-fingerprint: {root_fp}\n"
                               f"standby-public-key: {sb_b64}\nstandby-fingerprint: {sb_fp}\n")
     print(f"wrote {args.out}")

@@ -16,16 +16,17 @@ Each project's set in a Release is flat and named after the project:
 | File | What |
 |---|---|
 | `SHA384SUMS-<project>` | `<sha384>  <name>` per file, sorted, `sha384sum` format. Lists every package, the SBOM (`sbom-<project>-*.cdx.json`) and the provenance (`provenance-<project>.intoto.json`), and nothing else |
-| `SHA384SUMS-<project>.sig` | ML-DSA-87 signature over the manifest, context `keystone-release-manifest-v1` |
+| `SHA384SUMS-<project>.sig` | ML-DSA-87 signature over the manifest, context `ucslabs-release-manifest-v1` |
 | `SHA384SUMS-<project>.cert` | Certificate of the Release signing key: serial, root generation, algorithm, key, fingerprint, `not-before` and `not-after` (at most 13 months apart) |
-| `SHA384SUMS-<project>.cert.sig` | SLH-DSA-SHA2-256s signature over the certificate by the Release root key, context `keystone-release-cert-v1` |
+| `SHA384SUMS-<project>.cert.sig` | SLH-DSA-SHA2-256s signature over the certificate by the Release root key, context `ucslabs-release-cert-v1` |
 
 The context strings are fixed protocol values. A Release never carries a Revocation list or a
 root handover: those come from the trust state.
 
 ## Trust state
 
-Published in this repository after the key ceremony, never inside a Release:
+Published in this repository's `release-trust/` folder after the key ceremony, never inside a
+Release:
 
 - `anchors.txt`: the generation-1 Release root key and Standby root key, each with its
   `sha384:` fingerprint.
@@ -46,7 +47,7 @@ Download the Release's files into an empty folder, clone this repository, then:
 
 ```sh
 python3 release-manifest.py verify <release folder> --project <project> \
-  --trust-state <trust state folder> \
+  --trust-state release-trust \
   --root-fingerprint sha384:<root fingerprint> \
   --standby-fingerprint sha384:<standby fingerprint> \
   --state ~/.local/state/release-verify.json
@@ -116,7 +117,7 @@ set -euo pipefail
 cd "$(mktemp -d)"
 today=$(date -u +%F)
 field() { sed -n "s/^$1: //p" "$2"; }
-context() { echo "context-string:keystone-release-$1-v1"; }
+context() { echo "context-string:ucslabs-release-$1-v1"; }
 
 # 1. The root key: generation 1 only, matching the fingerprint you obtained outside GitHub.
 if [ -e "$trust/handovers" ]; then echo "a root handover exists: use the verifier"; exit 1; fi
