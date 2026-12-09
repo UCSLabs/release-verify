@@ -12,6 +12,12 @@ trap 'rm -rf "$tmp"' EXIT
 fails=0
 day() { date -u -d "$1 days" +%F; }
 today=$(day 0)
+# months_after <date> <n>: n months later, clamped to the month's last day, as the verifier does (GNU date overflows instead).
+months_after() {
+  python3 -c 'import sys, calendar, datetime as d
+t = d.date.fromisoformat(sys.argv[1]); m = t.month - 1 + int(sys.argv[2]); y = t.year + m // 12; m = m % 12 + 1
+print(d.date(y, m, min(t.day, calendar.monthrange(y, m)[1])))' "$1" "$2"
+}
 py() { python3 "$repo/release-manifest.py" "$@" > /dev/null; }
 
 # The README's openssl block, run as written.
@@ -178,7 +184,7 @@ recert cert-gen2 's/^root-generation: .*/root-generation: 2/'
 recert cert-alg-line 's/^algorithm: .*/algorithm: ML-DSA-65/'
 recert cert-fp-line "s/^fingerprint: .*/fingerprint: $zero_fp/"
 recert cert-tomorrow "s/^not-before: .*/not-before: $(day 1)/"
-recert cert-14-months "s/^not-after: .*/not-after: $(date -u -d "$(day -30) +14 months" +%F)/"
+recert cert-14-months "s/^not-after: .*/not-after: $(months_after "$(day -30)" 14)/"
 recert cert-no-not-before '/^not-before: /d'
 recert cert-no-not-after '/^not-after: /d'
 # An ML-DSA-65 key whose certificate says ML-DSA-87, and a manifest that key signed.
@@ -374,7 +380,7 @@ limit "provenance without subjects" "$tmp/r-prov-no-subjects" "$tmp/t-good" "pro
 limit "provenance subject not in the manifest" "$tmp/r-prov-unlisted-subject" "$tmp/t-good" "subject other.rpm is not in the manifest"
 
 # A certificate of exactly 13 months is accepted; a date only `date -d` refuses is refused by both.
-recert cert-13-months "s/^not-after: .*/not-after: $(date -u -d "$(day -30) +13 months" +%F)/"
+recert cert-13-months "s/^not-after: .*/not-after: $(months_after "$(day -30)" 13)/"
 expect 0 "verifier: certificate of 13 months" "verified" verify "$tmp/r-cert-13-months" "$tmp/t-good"
 recert cert-feb-31 's/^not-after: .*/not-after: 2099-02-31/'
 both "certificate not-after 2099-02-31" "$tmp/r-cert-feb-31" "$tmp/t-good" "not-after '2099-02-31' is not a date" \
