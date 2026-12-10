@@ -52,10 +52,10 @@ Subcommands:
     fingerprint <public or private key file>
 
 `cert`, `revocations` and `handover` write <out> and <out>.sig; they are the offline ceremony's
-tools. An encrypted key makes OpenSSL ask for its passphrase on the
-terminal, except in `sign` with --passin-env NAME: OpenSSL then reads it from the environment
-variable NAME (`-passin env:NAME`), so the release job never writes the decrypted key or the
-passphrase to disk.
+tools. For an encrypted key each command asks for its passphrase once, on
+the terminal, and gives it to OpenSSL through its own environment (`-passin env:`), never argv or
+disk; in `sign`, --passin-env NAME names a variable that already holds it, so the release job never
+writes the decrypted key or the passphrase to disk.
 `handover` refuses only the standby it spends as a new key; a key from an older generation is
 refused by `verify`, which has the trust state.
 
@@ -112,6 +112,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import getpass
 import hashlib
 import hmac
 import json
@@ -352,8 +353,26 @@ def openssl_path() -> str:
     return exe
 
 
+PASSIN_ENV = "RELEASE_MANIFEST_PASSPHRASE"
+
+
+def ask_passin(key: str) -> list[str] | None:
+    """For an encrypted PEM key, ask its passphrase once and hand it to every OpenSSL call of this
+    run through this process's environment: -passin env:, never argv or disk. Without this each
+    OpenSSL call asked again, two or three times per command. None for any other file: OpenSSL then
+    reads it as it is."""
+    try:
+        with open(key, "rb") as f:
+            encrypted = f.read(64).startswith(b"-----BEGIN ENCRYPTED PRIVATE KEY-----")
+    except OSError:
+        return None
+    if not encrypted:
+        return None
+    os.environ[PASSIN_ENV] = getpass.getpass(f"Enter pass phrase for {key}: ")
+    return ["-passin", f"env:{PASSIN_ENV}"]
+
+
 def run_openssl(args: list[str]) -> subprocess.CompletedProcess:
-    # stdin is left alone so that an encrypted key can ask for its passphrase on the terminal.
     return subprocess.run([openssl_path(), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           check=False)
 
@@ -981,6 +1000,8 @@ def cmd_sign(args: argparse.Namespace) -> int:
         if not ENV_NAME_RE.match(args.passin_env) or args.passin_env not in os.environ:
             raise UsageError(f"--passin-env {args.passin_env!r} does not name a set environment variable")
         passin = ["-passin", f"env:{args.passin_env}"]
+    else:
+        passin = ask_passin(args.key)
     m, m_sig, cert_name, cert_sig_name = set_names(project)
     cert = read_small(Path(args.cert), MAX_TEXT, "certificate")
     cert_sig = read_small(Path(args.cert_sig), MAX_SIG, "certificate signature")
@@ -1021,9 +1042,9 @@ def cmd_sign(args: argparse.Namespace) -> int:
     return 0
 
 
-def write_signed(out: str, text: str, key: str, context: str) -> None:
+def write_signed(out: str, text: str, key: str, context: str, passin: list[str] | None = None) -> None:
     data = text.encode()
-    sig, _ = sign_bytes(key, data, context, ROOT_ALG)
+    sig, _ = sign_bytes(key, data, context, ROOT_ALG, passin or ask_passin(key))
     Path(out).write_bytes(data)
     Path(out + ".sig").write_bytes(sig)
     print(f"wrote {out} and {out}.sig")
@@ -1113,7 +1134,8 @@ def cmd_handover(args: argparse.Namespace) -> int:
     sb_b64, sb_fp = public_key(args.standby_public, ROOT_ALG)
     if root_fp == sb_fp:
         raise UsageError("--root-public and --standby-public are the same key")
-    if fingerprint(public_der(args.standby_key)) in (root_fp, sb_fp):  # verify refuses a reused key
+    passin = ask_passin(args.standby_key)
+    if fingerprint(public_der(args.standby_key, passin)) in (root_fp, sb_fp):  # verify refuses a reused key
         raise UsageError("--standby-key is spent by this handover: it cannot be the new root or standby")
     text = ("format: ucslabs-release-root-handover-v1\n"
             f"generation: {generation}\ndate: {checked_date(args.date, '--date')}\n"
@@ -1126,7 +1148,7 @@ def cmd_handover(args: argparse.Namespace) -> int:
     except (OSError, Refusal) as exc:
         raise UsageError(f"--previous-list {args.previous_list} is not a Revocation list") from exc
     text += f"previous-list: sha384:{hashlib.sha384(data).hexdigest()}\n"
-    write_signed(args.out, text, args.standby_key, CTX_HANDOVER)
+    write_signed(args.out, text, args.standby_key, CTX_HANDOVER, passin)
     return 0
 
 
