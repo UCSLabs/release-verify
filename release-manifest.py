@@ -368,7 +368,10 @@ def ask_passin(key: str) -> list[str] | None:
         return None
     if not encrypted:
         return None
-    os.environ[PASSIN_ENV] = getpass.getpass(f"Enter pass phrase for {key}: ")
+    try:
+        os.environ[PASSIN_ENV] = getpass.getpass(f"Enter pass phrase for {key}: ")
+    except EOFError as exc:  # no terminal and nothing on stdin: say so, not an internal error
+        raise UsageError(f"no passphrase for {key}: run on a terminal, or use --passin-env with sign") from exc
     return ["-passin", f"env:{PASSIN_ENV}"]
 
 
@@ -1000,8 +1003,6 @@ def cmd_sign(args: argparse.Namespace) -> int:
         if not ENV_NAME_RE.match(args.passin_env) or args.passin_env not in os.environ:
             raise UsageError(f"--passin-env {args.passin_env!r} does not name a set environment variable")
         passin = ["-passin", f"env:{args.passin_env}"]
-    else:
-        passin = ask_passin(args.key)
     m, m_sig, cert_name, cert_sig_name = set_names(project)
     cert = read_small(Path(args.cert), MAX_TEXT, "certificate")
     cert_sig = read_small(Path(args.cert_sig), MAX_SIG, "certificate signature")
@@ -1030,6 +1031,8 @@ def cmd_sign(args: argparse.Namespace) -> int:
                  if n in files and not hmac.compare_digest(sha384_file(files[n]), entries[n])]
     if problems:
         raise Refusal("; ".join(problems))
+    if passin is None:  # asked after the cheap checks, so a typo there does not cost a passphrase
+        passin = ask_passin(args.key)
     if not hmac.compare_digest(fingerprint(public_der(args.key, passin)), values["fingerprint"]):
         raise Refusal("the signing key is not the one the certificate names")
     sig, der = sign_bytes(args.key, data, CTX_MANIFEST, SIGNING_ALG, passin)
@@ -1134,9 +1137,6 @@ def cmd_handover(args: argparse.Namespace) -> int:
     sb_b64, sb_fp = public_key(args.standby_public, ROOT_ALG)
     if root_fp == sb_fp:
         raise UsageError("--root-public and --standby-public are the same key")
-    passin = ask_passin(args.standby_key)
-    if fingerprint(public_der(args.standby_key, passin)) in (root_fp, sb_fp):  # verify refuses a reused key
-        raise UsageError("--standby-key is spent by this handover: it cannot be the new root or standby")
     text = ("format: ucslabs-release-root-handover-v1\n"
             f"generation: {generation}\ndate: {checked_date(args.date, '--date')}\n"
             f"root-public-key: {root_b64}\nroot-fingerprint: {root_fp}\n"
@@ -1148,6 +1148,10 @@ def cmd_handover(args: argparse.Namespace) -> int:
     except (OSError, Refusal) as exc:
         raise UsageError(f"--previous-list {args.previous_list} is not a Revocation list") from exc
     text += f"previous-list: sha384:{hashlib.sha384(data).hexdigest()}\n"
+    # Asked after the cheap checks, so a typo there does not cost a passphrase.
+    passin = ask_passin(args.standby_key)
+    if fingerprint(public_der(args.standby_key, passin)) in (root_fp, sb_fp):  # verify refuses a reused key
+        raise UsageError("--standby-key is spent by this handover: it cannot be the new root or standby")
     write_signed(args.out, text, args.standby_key, CTX_HANDOVER, passin)
     return 0
 
