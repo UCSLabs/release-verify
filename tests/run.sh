@@ -345,6 +345,56 @@ expect 0 "sign: encrypted key with --passin-env" "signed SHA384SUMS-demo" \
   env KEYPASS=test-only "repo=$repo" "tmp=$tmp" "k=$k" bash -c "$(declare -f sign_encrypted); sign_encrypted"
 expect 0 "verifier: Release signed with the encrypted key" "verified" verify "$tmp/r-encrypted" "$tmp/t-good"
 
+# An encrypted key's passphrase is asked for once per command. Piped, a second prompt would read
+# end of file and fail. With no terminal and nothing on stdin, it is a usage error.
+openssl pkey -in "$k/standby.pem" -aes256 -passout pass:root-only -out "$k/standby-encrypted.pem"
+# setsid drops the controlling terminal: getpass reads /dev/tty first, so under a terminal the pipe
+# and /dev/null would never be read.
+once() { local pw=$1; shift; echo "$pw" | setsid -w python3 "$repo/release-manifest.py" "$@"; }
+noinput() { setsid -w python3 "$repo/release-manifest.py" "$@" < /dev/null; }
+cert_args=(--root-key "$k/standby-encrypted.pem" --signing-public "$k/signing.pem" --serial 9 --generation 1
+  --not-before "$(day 0)" --not-after "$(day 30)")
+expect 0 "cert: an encrypted key's passphrase is asked once" "wrote" \
+  once root-only cert "${cert_args[@]}" --out "$tmp/cert-once"
+expect 0 "revocations: an encrypted key's passphrase is asked once" "wrote" \
+  once root-only revocations --root-key "$k/standby-encrypted.pem" --version 1 --generation 1 \
+  --issued "$(day 0)" --out "$tmp/list-once"
+expect 0 "handover: an encrypted key's passphrase is asked once" "wrote" \
+  once root-only handover --standby-key "$k/standby-encrypted.pem" --generation 2 --date "$(day 0)" \
+  --root-public "$k/root2.pem" --standby-public "$k/standby2.pem" --previous-list "$tmp/list-once" \
+  --out "$tmp/handover-once"
+expect 2 "handover: an encrypted standby reused as the new root is refused" "spent by this handover" \
+  once root-only handover --standby-key "$k/standby-encrypted.pem" --generation 2 --date "$(day 0)" \
+  --root-public "$k/standby.pem" --standby-public "$k/standby2.pem" --previous-list "$tmp/list-once" \
+  --out "$tmp/handover-reused"
+expect 2 "handover: a bad --previous-list is refused before the passphrase is asked" "is not a Revocation list" \
+  noinput handover --standby-key "$k/standby-encrypted.pem" --generation 2 --date "$(day 0)" \
+  --root-public "$k/root2.pem" --standby-public "$k/standby2.pem" --previous-list "$tmp/missing" \
+  --out "$tmp/handover-missing"
+mkfifo "$tmp/key-fifo"
+expect 2 "cert: a FIFO as the key is refused, not opened" "is not a file" \
+  noinput cert --root-key "$tmp/key-fifo" --signing-public "$k/signing.pem" --serial 9 --generation 1 \
+  --not-before "$(day 0)" --not-after "$(day 30)" --out "$tmp/cert-fifo"
+# The passphrase never reaches an OpenSSL command line: a spy openssl first on PATH logs its argv.
+mkdir "$tmp/spy"
+printf '#!/bin/sh\necho "$*" >> "%s"\nexec "%s" "$@"\n' "$tmp/spy.log" "$(command -v openssl)" > "$tmp/spy/openssl"
+chmod +x "$tmp/spy/openssl"
+expect 0 "cert: through a spy openssl" "wrote" \
+  env PATH="$tmp/spy:$PATH" bash -c "$(declare -f once); repo=\$1; shift; once \"\$@\"" _ "$repo" \
+  root-only cert "${cert_args[@]}" --out "$tmp/cert-spy"
+expect 0 "cert: the spy saw OpenSSL read the passphrase from the environment" "" \
+  grep -q "env:RELEASE_MANIFEST_PASSPHRASE" "$tmp/spy.log"
+expect 1 "cert: the passphrase is on no OpenSSL command line" "" grep -q root-only "$tmp/spy.log"
+expect 2 "cert: a wrong passphrase is refused" "or the passphrase is wrong" \
+  once wrong cert "${cert_args[@]}" --out "$tmp/cert-wrong"
+expect 2 "cert: no terminal and nothing on stdin is a usage error" "no passphrase for" \
+  noinput cert "${cert_args[@]}" --out "$tmp/cert-eof"
+cp -r "$tmp/r-encrypted" "$tmp/r-prompt"
+rm -f "$tmp/r-prompt"/SHA384SUMS-demo.sig "$tmp/r-prompt"/SHA384SUMS-demo.cert "$tmp/r-prompt"/SHA384SUMS-demo.cert.sig
+expect 0 "sign: without --passin-env, an encrypted key's passphrase is asked once" "signed SHA384SUMS-demo" \
+  once test-only sign "$tmp/r-prompt" --project demo --key "$k/signing-encrypted.pem" \
+  --cert "$tmp/good.cert" --cert-sig "$tmp/good.cert.sig"
+
 # Usage errors.
 expect 2 "verifier: no --trust-state" "--trust-state" python3 "$repo/release-manifest.py" verify "$tmp/r-good" \
   --project demo --root-fingerprint "$root_fp" --standby-fingerprint "$standby_fp"
