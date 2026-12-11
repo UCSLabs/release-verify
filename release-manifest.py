@@ -361,6 +361,8 @@ def ask_passin(key: str) -> list[str] | None:
     run through this process's environment: -passin env:, never argv or disk. Without this each
     OpenSSL call asked again, two or three times per command. None for any other file: OpenSSL then
     reads it as it is."""
+    if not Path(key).is_file():  # a FIFO would block the open; public_der refuses it later
+        return None
     try:
         with open(key, "rb") as f:
             encrypted = f.read(64).startswith(b"-----BEGIN ENCRYPTED PRIVATE KEY-----")
