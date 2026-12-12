@@ -1,0 +1,5 @@
+format: ucslabs-release-anchors-v1
+root-public-key: MFAwCwYJYIZIAWUDBAMYA0EAcP7gggpYF7d470u9yK+EwvIMWxJ5sFSZNaYSaT//EMINDUygZoa2ULoWa36mB16Q1/0P+gYc4OjMlmn/s/1msA==
+root-fingerprint: sha384:6e6406a554eb48c5919e386e99ef55662c9f9731d29e39af371a7da28d6cc0cb59bf5ed08c4f5191c3a6fb7b2fe0ec83
+standby-public-key: MFAwCwYJYIZIAWUDBAMYA0EArGWL6QySVYSaHzB/JvEm2R/05FBZv2B0DYhtPJMX8MRlWi5WpCrr/7BfUr/m0hOsK4V3aN4C2Jlws4g0NeDssA==
+standby-fingerprint: sha384:fd3f550fb64e331707ef2b50bb06104a1dcf49c0a0a6b82c9ac26a6ec9e7e088e0a9551b8ac3517e83b40db599dfc559
