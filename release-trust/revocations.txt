@@ -1,0 +1,4 @@
+format: ucslabs-release-revocation-v1
+version: 1
+root-generation: 1
+issued: 2026-12-12
