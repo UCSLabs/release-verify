@@ -68,7 +68,8 @@ the future, older than the state file's, or one that drops a revoked key the sta
 for that root; a certificate not signed by the newest root, outside
 its dates or longer than 13 months, or on the Revocation list; a signing key that is not the
 certificate's; any algorithm but ML-DSA-87 for signing and SLH-DSA-SHA2-256s for the roots; a
-manifest that is malformed, does not list the SBOM and provenance, or does not match the files; a
+manifest that is malformed, does not list the SBOM and provenance, has a package and does not list
+BINARIES-<project> (the programs in its packages), or does not match the files; a
 provenance file that does not cover the manifest; a file that belongs to no set that verifies (with
 --all, to no set or to two); a directory, a link or an unsafe name; a key reused across roles or
 generations. With --project, a file of another project's set is accepted only when that set
@@ -150,6 +151,14 @@ CERT_MAX_MONTHS = 13
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}\Z")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~-]{0,199}\Z")
 LINE_RE = re.compile(r"^([0-9a-f]{96})  ([^\n]+)\Z")
+# A set with a package lists its programs in BINARIES-<project>. These three sets were signed before
+# that rule: they verify, and are signed again, as they are. Each is known by the SHA-384 of its one
+# package, so no other set passes for one, whatever its name. Never add a set here.
+BEFORE_BINARIES = frozenset({
+    "159011c5f22c5d608cf68ab264650dcabef2d5f4659faf2c3f81db0638dff6e1fc625f70022d00f36cc548da1ecb1c4d",
+    "6a822767154f9c916bb8762fef4326ad1ce671d5db9258f9896b6b475c9dbe8083f4313a839dad1c2a9851ace74d9159",
+    "bf682c0fd92b0d0653c3b75538f88b44727f4481370487958c0aa414d42e3da351168c7853a8e74ca311f5508eb1b819",
+})
 FINGERPRINT_RE = re.compile(r"^sha384:[0-9a-f]{96}\Z")
 INT_RE = re.compile(r"^[1-9][0-9]{0,8}\Z")
 DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
@@ -313,6 +322,19 @@ def int_field(values: dict[str, str], key: str, what: str) -> int:
     return int(values[key])
 
 
+def packages(project: str, names) -> list[str]:
+    """The files of a set that are neither its SBOMs, its provenance nor its list of programs."""
+    return sorted(n for n in names if n not in (f"provenance-{project}.intoto.json", f"BINARIES-{project}")
+                  and not (n.startswith(f"sbom-{project}-") and n.endswith(".cdx.json")))
+
+
+def signed_before_binaries(project: str, entries: dict[str, str]) -> bool:
+    """Is this one of the three sets that have no list of programs, and never get one? By its files'
+    digests."""
+    its = packages(project, entries)
+    return len(its) == 1 and entries[its[0]] in BEFORE_BINARIES
+
+
 def parse_manifest(data: bytes, project: str) -> dict[str, str]:
     entries: dict[str, str] = {}
     previous = b""
@@ -334,6 +356,8 @@ def parse_manifest(data: bytes, project: str) -> dict[str, str]:
         missing.append(f"an SBOM (sbom-{project}-*.cdx.json)")
     if f"provenance-{project}.intoto.json" not in entries:
         missing.append(f"provenance-{project}.intoto.json")
+    if packages(project, entries) and f"BINARIES-{project}" not in entries and not signed_before_binaries(project, entries):
+        missing.append(f"BINARIES-{project}, the programs in its packages")
     if missing:
         raise Refusal(f"{project}: the manifest does not list " + " or ".join(missing))
     return entries
@@ -773,9 +797,8 @@ def verify_set(project: str, files: dict[str, Path], trust: Trust, now: date,
     errors: list[str] = []
     wanted = sorted(entries) if only is None else sorted(only)
     prov = f"provenance-{project}.intoto.json"
-    if only is not None and all(n == prov or (n.startswith(f"sbom-{project}-") and n.endswith(".cdx.json"))
-                                for n in only):
-        errors.append(f"{project}: --only names no package, only the SBOM or the provenance")
+    if only is not None and not packages(project, only):
+        errors.append(f"{project}: --only names no package, only the SBOM, the provenance or the list of programs")
     for name in wanted:
         if name not in entries:
             errors.append(f"{project}: {name} is not in the manifest")
@@ -940,7 +963,7 @@ def cmd_make(args: argparse.Namespace) -> int:
     if not names:
         raise Refusal(f"{dist} has no files to list")
     data = "".join(f"{sha384_file(files[n])}  {n}\n" for n in names).encode()
-    parse_manifest(data, project)  # refuses a set without its SBOM and provenance
+    parse_manifest(data, project)  # refuses a set without its SBOM, provenance and list of programs
     (dist / set_names(project)[0]).write_bytes(data)
     print(f"wrote {set_names(project)[0]} with {len(names)} entries")
     return 0

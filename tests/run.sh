@@ -144,7 +144,8 @@ release() {
   mkdir -p "$dir"
   head -c 4096 /dev/urandom > "$dir/demo-1.0.0.rpm"
   echo '{"bomFormat": "CycloneDX"}' > "$dir/sbom-demo-1.0.0.cdx.json"
-  subjects=$(subject "$dir" demo-1.0.0.rpm)
+  (cd "$dir" && sha384sum demo-1.0.0.rpm > BINARIES-demo) # stands in for the list of its programs
+  subjects="$(subject "$dir" demo-1.0.0.rpm), $(subject "$dir" BINARIES-demo)"
   [ "${4:-both}" = package ] || subjects="$subjects, $(subject "$dir" sbom-demo-1.0.0.cdx.json)"
   printf '{"_type": "https://in-toto.io/Statement/v1", "predicateType": "https://slsa.dev/provenance/v1", "subject": [%s]}\n' \
     "$subjects" > "$dir/provenance-demo.intoto.json"
@@ -167,8 +168,13 @@ touch "$tmp/r-desktop-ini/desktop.ini"
 # A manifest without the SBOM, signed with openssl alone (`make` and `sign` refuse it).
 cp -r "$tmp/r-good" "$tmp/r-no-sbom"
 rm "$tmp/r-no-sbom/sbom-demo-1.0.0.cdx.json"
-(cd "$tmp/r-no-sbom" && sha384sum demo-1.0.0.rpm provenance-demo.intoto.json > SHA384SUMS-demo)
+(cd "$tmp/r-no-sbom" && sha384sum BINARIES-demo demo-1.0.0.rpm provenance-demo.intoto.json > SHA384SUMS-demo)
 signed "$tmp/r-no-sbom/SHA384SUMS-demo" "$k/signing.pem" manifest
+# One without the list of programs, made the same way.
+cp -r "$tmp/r-good" "$tmp/r-no-binaries"
+rm "$tmp/r-no-binaries/BINARIES-demo"
+(cd "$tmp/r-no-binaries" && sha384sum demo-1.0.0.rpm provenance-demo.intoto.json sbom-demo-1.0.0.cdx.json > SHA384SUMS-demo)
+signed "$tmp/r-no-binaries/SHA384SUMS-demo" "$k/signing.pem" manifest
 # The manifest signed by an ML-DSA-87 key the certificate does not name.
 cp -r "$tmp/r-good" "$tmp/r-other-signer"
 signed "$tmp/r-other-signer/SHA384SUMS-demo" "$k/signing2.pem" manifest
@@ -293,6 +299,7 @@ expect 1 "verifier: --all, desktop.ini in the folder" "desktop.ini belongs to no
   python3 "$repo/release-manifest.py" verify "$tmp/r-desktop-ini" --all --trust-state "$tmp/t-good" \
   --root-fingerprint "$root_fp" --standby-fingerprint "$standby_fp" --at-date "$today"
 limit "manifest without an SBOM" "$tmp/r-no-sbom" "$tmp/t-good" "the manifest does not list an SBOM"
+limit "manifest without the list of programs" "$tmp/r-no-binaries" "$tmp/t-good" "the manifest does not list BINARIES-demo"
 limit "provenance does not cover the SBOM" "$tmp/r-provenance-short" "$tmp/t-good" \
   "sbom-demo-1.0.0.cdx.json is in the manifest but provenance-demo.intoto.json does not cover it"
 
@@ -409,7 +416,7 @@ provset() {
   cp -r "$tmp/r-good" "$dir"
   rm "$dir/provenance-demo.intoto.json"
   [ "$2" = none ] || printf '%s\n' "$2" > "$dir/provenance-demo.intoto.json"
-  (cd "$dir" && sha384sum demo-1.0.0.rpm provenance-demo.intoto.json sbom-demo-1.0.0.cdx.json 2> /dev/null \
+  (cd "$dir" && sha384sum BINARIES-demo demo-1.0.0.rpm provenance-demo.intoto.json sbom-demo-1.0.0.cdx.json 2> /dev/null \
     > SHA384SUMS-demo || true)
   signed "$dir/SHA384SUMS-demo" "$k/signing.pem" manifest
 }
@@ -447,6 +454,8 @@ expect 0 "verifier: --only a package" "listed files not checked" verify "$tmp/r-
   --only demo-1.0.0.rpm
 expect 1 "verifier: --only the SBOM and the provenance" "--only names no package" verify "$tmp/r-good" \
   "$tmp/t-good" --only sbom-demo-1.0.0.cdx.json provenance-demo.intoto.json
+expect 1 "verifier: --only the list of programs" "--only names no package" verify "$tmp/r-good" \
+  "$tmp/t-good" --only BINARIES-demo
 expect 2 "verifier: --only with --all" "--only goes with --project" all "$tmp/r-good" "$tmp/t-good" --only x
 
 # Handover chain: a handover signed by the wrong key, and one stripped from the trust state.

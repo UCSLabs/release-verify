@@ -15,7 +15,7 @@ Each project's set in a Release is flat and named after the project:
 
 | File | What |
 |---|---|
-| `SHA384SUMS-<project>` | `<sha384>  <name>` per file, sorted, `sha384sum` format. Lists every package, the SBOM (`sbom-<project>-*.cdx.json`) and the provenance (`provenance-<project>.intoto.json`), and nothing else |
+| `SHA384SUMS-<project>` | `<sha384>  <name>` per file, sorted, `sha384sum` format. Lists every package, the SBOM (`sbom-<project>-*.cdx.json`), the provenance (`provenance-<project>.intoto.json`) and, in a set with a package, the list of its programs (`BINARIES-<project>`), and nothing else. Three sets signed before that list existed have none: the verifier knows them by the digest of their package |
 | `SHA384SUMS-<project>.sig` | ML-DSA-87 signature over the manifest, context `ucslabs-release-manifest-v1` |
 | `SHA384SUMS-<project>.cert` | Certificate of the Release signing key: serial, root generation, algorithm, key, fingerprint, `not-before` and `not-after` (at most 13 months apart) |
 | `SHA384SUMS-<project>.cert.sig` | SLH-DSA-SHA2-256s signature over the certificate by the Release root key, context `ucslabs-release-cert-v1` |
@@ -130,8 +130,8 @@ They do **not** check, and only the verifier does:
   Only `--state` sees either.
 - **Unlisted files.** A file in the folder that the manifest does not list is not noticed: check
   only files the manifest lists, and install nothing else.
-- **The SBOM and provenance.** They do not check that the manifest lists them, or that the
-  provenance covers the manifest.
+- **The SBOM, the provenance and the list of programs.** They do not check that the manifest lists
+  them, or that the provenance covers the manifest.
 - **Strict formats.** They read fields with `sed` and do not refuse unknown or out-of-order
   fields, a certificate longer than 13 months, the root generation a certificate or list names,
   or a malformed `revoked:` line.
